@@ -95,3 +95,7 @@ python -m unittest discover -s tests -v
 ## License
 
 MIT
+
+---
+
+Maintained by 皇者华 · 2026
