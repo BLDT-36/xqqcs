@@ -183,47 +183,72 @@ class TestPostProcess(unittest.TestCase):
 
 
 class TestPayScore(unittest.TestCase):
-    """付款历史这一维：0-20 分。核心是「没数据不假装有数据」。"""
+    """付款历史这一维：0-20 分。核心是「没数据不假装有数据」。
+
+    参数是 (open_n, 维护者关的 completed, 维护者关的 rejected, 作者自关数)。
+    """
 
     def test_neutral_when_no_history(self):
         # 从未关过任何赏金 issue：不奖不罚，给中性分
-        score, note = bs.pay_score(0, 0, 0)
+        score, note = bs.pay_score(0, 0, 0, 0)
         self.assertEqual(score, 9.0)
         self.assertEqual(note, "无历史")
 
     def test_open_but_never_closed_is_unknown(self):
         # 开了一堆但一个都没关过：还是中性，不能当成「没钱」
-        score, note = bs.pay_score(12, 0, 0)
+        score, note = bs.pay_score(12, 0, 0, 0)
         self.assertEqual(score, 9.0)
         self.assertEqual(note, "无成交记录")
 
     def test_all_completed_scores_high(self):
-        score, note = bs.pay_score(0, 20, 0)
+        score, note = bs.pay_score(0, 20, 0, 0)
         self.assertGreater(score, 18.0)
-        self.assertEqual(note, "20/20 已兑现")
+        self.assertEqual(note, "20/20 维护者确认")
 
     def test_all_rejected_scores_low(self):
-        score, _ = bs.pay_score(0, 0, 20)
+        score, _ = bs.pay_score(0, 0, 20, 0)
         self.assertLess(score, 3.0)
 
     def test_small_sample_is_damped(self):
         # 只关过一条：不能因为 100% 就给满分，要往中性收
-        one, _ = bs.pay_score(0, 1, 0)
-        many, _ = bs.pay_score(0, 20, 0)
+        one, _ = bs.pay_score(0, 1, 0, 0)
+        many, _ = bs.pay_score(0, 20, 0, 0)
         self.assertLess(one, many)
         self.assertLess(one, 13.0)
 
     def test_open_pile_without_closing_is_penalised(self):
         # 开着十几个、成交率又低 = 拿赏金当广告位
-        piled, _ = bs.pay_score(40, 2, 8)
-        clean, _ = bs.pay_score(0, 2, 8)
+        piled, _ = bs.pay_score(40, 2, 8, 0)
+        clean, _ = bs.pay_score(0, 2, 8, 0)
         self.assertLess(piled, clean)
 
     def test_never_exceeds_cap(self):
-        for args in [(0, 0, 0), (0, 100, 0), (5, 50, 1), (100, 0, 100)]:
+        for args in [(0, 0, 0, 0), (0, 100, 0, 0), (5, 50, 1, 0), (100, 0, 100, 0),
+                     (0, 0, 0, 100), (50, 10, 10, 40)]:
             score, _ = bs.pay_score(*args)
             self.assertGreaterEqual(score, 0.0)
             self.assertLessEqual(score, 20.0)
+
+    def test_self_closed_counts_leave_no_credit(self):
+        # 关键回归：全部由作者自己关掉的 issue，一条都不该算「兑现」。
+        # 实测 bad-antics/lateralus-lang —— 15 条关闭全是作者自己关，
+        # 旧口径按 state_reason 算它 7/15 已兑现，排进前五。
+        score, note = bs.pay_score(283, 0, 0, 15)
+        self.assertLess(score, 3.0)
+        self.assertIn("自关", note)
+
+    def test_maintainer_close_beats_self_close(self):
+        # 同样关掉 8 条，维护者确认的必须远高于自己关的
+        real, _ = bs.pay_score(0, 8, 0, 0)
+        fake, _ = bs.pay_score(0, 0, 0, 8)
+        self.assertGreater(real, fake + 10.0)
+
+    def test_one_or_two_self_closes_are_soft(self):
+        # 一两条自己关的可能只是重复 / 放弃，不该被打成 2.5 分那么狠
+        one, note = bs.pay_score(5, 0, 0, 1)
+        self.assertGreater(one, 4.0)
+        self.assertLess(one, 9.0)
+        self.assertIn("自关", note)
 
 
 class TestBountyLabel(unittest.TestCase):
@@ -289,7 +314,9 @@ class TestScoreOne(unittest.TestCase):
                 "language": language, "archived": False}
 
     def test_total_is_capped_at_100(self):
-        m = bs.score_one(self._issue(), self._repo(), 1, payout={"open": 1, "completed": 50, "rejected": 1})
+        m = bs.score_one(self._issue(), self._repo(), 1,
+                         payout={"open": 1, "maint_completed": 50,
+                                 "maint_rejected": 1, "self_closed": 0})
         self.assertLessEqual(m["score"], 100.0)
         self.assertLessEqual(m["raw"], 100.0)
 
@@ -300,20 +327,96 @@ class TestScoreOne(unittest.TestCase):
 
     def test_payout_used_when_given(self):
         rich = bs.score_one(self._issue(), self._repo(), 1,
-                            payout={"open": 2, "completed": 40, "rejected": 2})
+                            payout={"open": 2, "maint_completed": 40,
+                                    "maint_rejected": 2, "self_closed": 0})
         poor = bs.score_one(self._issue(), self._repo(), 1,
-                            payout={"open": 40, "completed": 0, "rejected": 0})
+                            payout={"open": 40, "maint_completed": 0,
+                                    "maint_rejected": 0, "self_closed": 0})
         self.assertGreater(rich["history"], poor["history"])
         self.assertGreater(rich["score"], poor["score"])
+
+    def test_self_closed_history_does_not_beat_no_history(self):
+        # 全部自己关的，不该比「查不到历史」更好 —— 后者至少还是未知
+        fake = bs.score_one(self._issue(), self._repo(), 1,
+                            payout={"open": 100, "maint_completed": 0,
+                                    "maint_rejected": 0, "self_closed": 15})
+        unknown = bs.score_one(self._issue(), self._repo(), 1, payout=None)
+        self.assertLess(fake["history"], unknown["history"])
 
     def test_farm_cap_still_wins(self):
         # 就算付款历史满分，农场也压到 12 分
         m = bs.score_one(self._issue(), self._repo(), 1,
-                         payout={"open": 0, "completed": 99, "rejected": 0})
+                         payout={"open": 0, "maint_completed": 99,
+                                 "maint_rejected": 0, "self_closed": 0})
         self.assertEqual(m["verdict"], "REAL")  # 这条本身不农场
         m2 = bs.score_one(self._issue(), self._repo(), 1,
-                          payout={"open": 0, "completed": 99, "rejected": 0})
+                          payout={"open": 0, "maint_completed": 99,
+                                  "maint_rejected": 0, "self_closed": 0})
         self.assertLessEqual(m2["score"], 100.0)
+
+    # ---- 没写金额的排在有金额的后面（但分数不被削减）----
+
+    def test_no_amount_gets_lower_tier(self):
+        # hanzoai/* 的 [Intern]：标题没数字、正文只有 onboarding 链接
+        intern = self._issue(
+            title="[Intern] Standalone Tauri desktop build & cross-OS QA",
+            body="**Track:** Pod D **Onboarding Guide:** https://docs.example/docs "
+                 "**Bounty Program:** https://example.ai/bounty ## Objective Clone it",
+            comments=1, days=2, labels=["bounty", "intern"])
+        m = bs.score_one(intern, self._repo(), 1, payout=None)
+        self.assertEqual(m["amount"], 0.0)
+        self.assertEqual(m["tier"], 1)
+
+    def test_priced_issue_gets_top_tier(self):
+        m = bs.score_one(self._issue(), self._repo(), 1)
+        self.assertEqual(m["amount"], 100.0)
+        self.assertEqual(m["tier"], 0)
+
+    def test_sort_puts_priced_first_even_with_lower_score(self):
+        priced = {"meta": {"tier": 0, "score": 20.0, "age_days": 40}}
+        unpriced = {"meta": {"tier": 1, "score": 90.0, "age_days": 1}}
+        got = sorted([unpriced, priced], key=bs.sort_key)
+        self.assertIs(got[0], priced)
+
+    def test_sort_within_tier_uses_score_then_age(self):
+        a = {"meta": {"tier": 0, "score": 50.0, "age_days": 9}}
+        b = {"meta": {"tier": 0, "score": 50.0, "age_days": 2}}
+        c = {"meta": {"tier": 0, "score": 70.0, "age_days": 30}}
+        got = sorted([a, b, c], key=bs.sort_key)
+        self.assertEqual([r["meta"]["score"] for r in got], [70.0, 50.0, 50.0])
+        self.assertEqual(got[1]["meta"]["age_days"], 2)
+
+    # ---- 从来没兑现过的项目要再降一档 ----
+
+    def test_zero_payout_gets_extra_tier(self):
+        # 15 条关闭全自关、零维护者确认 = 从没付过钱
+        m = bs.score_one(self._issue(title="[bounty] fix x, $25", days=0.4),
+                         self._repo(), 1,
+                         payout={"open": 283, "maint_completed": 0,
+                                 "maint_rejected": 0, "self_closed": 15})
+        self.assertEqual(m["amount"], 25.0)   # 写了金额
+        self.assertEqual(m["tier"], 1)        # 但零兑现，掉到第二档
+
+    def test_paid_project_keeps_top_tier(self):
+        m = bs.score_one(self._issue(), self._repo(), 1,
+                         payout={"open": 5, "maint_completed": 20,
+                                 "maint_rejected": 1, "self_closed": 2})
+        self.assertEqual(m["tier"], 0)
+
+    def test_two_self_closes_are_not_zero_payout(self):
+        # 1-2 条自关是正常的（自己发现搞错了），不算零兑现
+        m = bs.score_one(self._issue(), self._repo(), 1,
+                         payout={"open": 1, "maint_completed": 0,
+                                 "maint_rejected": 0, "self_closed": 2})
+        self.assertEqual(m["tier"], 0)
+
+    def test_unpriced_and_zero_payout_stacks(self):
+        # 既没写钱又没兑现过 = 第三档，排在最后
+        m = bs.score_one(self._issue(title="[Intern] try our app", days=1),
+                         self._repo(), 1,
+                         payout={"open": 283, "maint_completed": 0,
+                                 "maint_rejected": 0, "self_closed": 15})
+        self.assertEqual(m["tier"], 2)
 
 
 class TestDaysOld(unittest.TestCase):

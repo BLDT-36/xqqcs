@@ -113,6 +113,45 @@ def budget_left():
         return None
 
 
+GQL = "https://api.github.com/graphql"
+
+
+def graphql(query, variables=None, retries=2):
+    """GraphQL 查询。没 token 直接抛异常 —— 匿名访问 graphql 是 401。
+
+    只在 api_get 之外单开一个通道，是因为它和 REST 共用额度池里的不同桶：
+    REST search 30/分钟（扫描时一眨眼就没了），GraphQL 5000/小时。
+    """
+    if not _TOKEN:
+        raise RuntimeError("graphql requires a token")
+    body = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(
+                GQL, data=body, headers=dict(UA, **{"Content-Type": "application/json"})
+            )
+            with OPENER.open(req, timeout=25) as r:
+                raw = r.read().decode("utf-8", "replace")
+            data = json.loads(raw)
+            if data.get("errors"):
+                raise RuntimeError(f"graphql: {data['errors'][0].get('message', 'error')}")
+            return data.get("data") or {}
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code in (403, 429) and attempt < retries:
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+        except Exception as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise last_err
+
+
 def check_rate_limit():
     """不消耗额度地查剩余量。"""
     try:
@@ -209,12 +248,20 @@ def repo_info(full_name):
 # 这是整套打分里最难伪造的一维。
 #
 # 「挂着 $500 赏金」谁都会写；「过去真的关掉过 40 个赏金 issue，其中 37 个是
-# completed、3 个是 not planned」伪造不了 —— 那需要真的干活、真的付钱。
+# 维护者关的」伪造不了 —— 那需要真的干活、真的付钱。
 #
-# 判据用的是 issue 的 state_reason：
-#   completed   = 事情做完了（绝大多数情况下 = 付了钱）
+# 判据用的是 issue 的 state_reason **加上关闭者是谁**：
+#   completed   = 事情做完了 —— 但任何有权限的人都能选这个原因
 #   not_planned = 被拒了 / 不做了（不给钱，或者问题本身不成立）
-# 一个赏金链上 completed 占九成，和一条 completed 都没有，是两种生态。
+#   closed_by   = 谁按的关闭键
+#
+# 只数 state_reason 会被一个很简单的动作骗过去：自己把写不下去的 issue 标成
+# completed 关掉。实测 bad-antics/lateralus-lang 就是这么干的 ——
+# 15 条关闭全部由作者自己关，按 state_reason 算它是 7/15「已兑现」，
+# 于是它排进了前五名，跟真付钱的仓库并排。
+# 对照 paraspell/xcm-tools（真发 USDC）：27 条由维护者 dudo50 关闭。
+#
+# 所以「兑现」只算：**关闭者不是作者本人** 且 state_reason == completed。
 
 _RE_BOUNTY_LABEL = re.compile(r"bounty|reward|\bpaid\b|💎|💰", re.I)
 
@@ -241,75 +288,135 @@ def bounty_label_of(labels, title=""):
     return None
 
 
-def pay_score(open_n, completed_n, rejected_n):
-    """纯函数：把三个计数变成一个 0-20 的分数。不联网，便于测试。
+def pay_score(open_n, maintainer_completed, maintainer_rejected, self_closed):
+    """纯函数：把四个计数变成一个 0-20 的分数。不联网，便于测试。
 
-    - 完全没有历史记录（新仓库）-> 中性，不奖不罚
-    - 有历史、completed 占多数   -> 满分区间
-    - 有历史、一个都没 completed -> 接近零
+    maintainer_* 只统计「不是作者本人关的」，self_closed 是作者自己关的。
+
+    为什么要区分谁关的：`reason:completed` 是**任何有权限的人都能选的**，
+    作者自己把写不下去的 issue 标成 completed 关掉，和真实打款在 API 上长得一样。
+    实测 bad-antics/lateralus-lang：15 条关闭全部由作者自己关，
+    但按 state_reason 算它是 7/15「已兑现」，排进了前五名。
+    对照 paraspell/xcm-tools：27 条由维护者 dudo50 关闭 —— 那才叫证据。
+
+    - 完全没有历史记录（新仓库）      -> 中性 9 分，不奖不罚
+    - 维护者关的、completed 占多数    -> 满分区间
+    - 全部由作者自己关                -> 强负面信号，比「没有历史」还低
     """
-    total_closed = completed_n + rejected_n
-    if total_closed == 0:
+    decided = maintainer_completed + maintainer_rejected
+
+    if decided == 0:
+        if self_closed >= 3:
+            # 关掉的全都自己关的：没人确认过钱真的到过谁手上。
+            # 这比「查不到历史」更糟 —— 后者是不知道，这里是知道了但没有兑现证据。
+            return 2.5, f"{self_closed} 条全自关"
+        if self_closed > 0:
+            return 6.0, f"{self_closed} 条自关"
         if open_n == 0:
-            # 连 open 都没有：bounty 标签存在但从来没用过，没什么可说的
+            # 连 open 都没有：bounty 标记存在但从来没用过，没什么可说的
             return 9.0, "无历史"
         # 新开了 issue 但还没关过任何一个 -> 只能说是「未知」
         return 9.0, "无成交记录"
 
-    rate = completed_n / total_closed
+    # 分母要算上自关的。只看维护者关的那部分会得出很荒唐的结论：
+    # 实测 riteshbonthalakoti/HELPDESK.AI 是 29 条维护者确认 + 71 条自关，
+    # 只按 29/29 算它是满分 20 —— 那 71 条「开了又自己关」被当成不存在了。
+    # 真正该问的是：所有关掉的 issue 里，有多大比例是维护者认的。
+    total_touch = decided + self_closed
+    rate = maintainer_completed / total_touch
 
     # 基准分跟着成交率走：0% -> 1.5 分，100% -> 20 分
     base = 1.5 + 18.5 * rate
 
     # 样本太少时朝中性收拢，避免「1 个关了就满分」的假信号
-    confidence = min(1.0, total_closed / 8.0)
+    confidence = min(1.0, total_touch / 8.0)
     score = 9.0 + (base - 9.0) * confidence
 
     # 堆积：开着的一堆却几乎不关，说明在拿赏金当广告位
     if open_n >= 10 and rate < 0.3:
         score *= 0.6
 
-    return max(0.0, min(20.0, score)), f"{completed_n}/{total_closed} 已兑现"
+    note = f"{maintainer_completed}/{total_touch} 维护者确认"
+    return max(0.0, min(20.0, score)), note
+
+
+# GraphQL 只在有 token 时可用（匿名访问 graphql 直接 401）。
+# 好处有两个：①不吃 search 额度（30/分钟太紧），走 graphql 的 5000/小时；
+# ②一次请求同时拿 open 数和「谁关的」，REST 拿不到 closed_by。
+_GQL_SEARCH = """
+query($o:String!,$c:String!){
+  open: search(query:$o, type:ISSUE, first:1){ issueCount }
+  closed: search(query:$c, type:ISSUE, first:100){
+    issueCount
+    nodes{
+      ... on Issue{
+        number stateReason
+        author{login}
+        timelineItems(itemTypes:[CLOSED_EVENT], last:1){
+          nodes{ ... on ClosedEvent{ actor{login} } }
+        }
+      }
+    }
+  }
+}
+"""
+
+# 大于 100 就说明样本被截断了 —— 打分会失真，但至少方向对。
+_GQL_CLOSED_CAP = 100
 
 
 def pay_history(repo_name, label):
-    """查一个仓库的赏金兑现历史。两次小请求，带缓存。
+    """查一个仓库的赏金兑现历史。一次 GraphQL 请求，带缓存。
 
-    返回 {"open": n, "completed": n, "rejected": n, "ok": bool}
-    ok=False 表示这次没查到（额度、网络、异常），打分时按「无数据」处理。
+    返回 {"open","maint_completed","maint_rejected","self_closed","ok","capped"}
+    ok=False 表示这次没查到（无 token / 额度 / 网络 / GraphQL 报错），
+    打分时按「无数据」处理 —— 宁可不知道，也不要拿猜当成查过。
     """
     key = (repo_name, label)
     if key in _pay_cache:
         return _pay_cache[key]
 
-    empty = {"open": 0, "completed": 0, "rejected": 0, "ok": False}
+    empty = {"open": 0, "maint_completed": 0, "maint_rejected": 0,
+             "self_closed": 0, "ok": False, "capped": False}
     if not label:
         _pay_cache[key] = empty
         return empty
 
-    def count(extra):
-        # 标题式赏金不能拼 label: 查询——GitHub 会把 "__title__" 当成一个字面标签名，
-        # 查询照常返回 200、total_count 恒为 0，是那种「不报错但也没查对」的静默失效。
-        if label == TITLE_BOUNTY:
-            q = f'repo:{repo_name} type:issue bounty in:title {extra}'.strip()
-        else:
-            q = f'repo:{repo_name} label:"{label}" type:issue {extra}'.strip()
-        data = api_get("/search/issues", {"q": q, "per_page": 1})
-        return int(data.get("total_count", 0))
+    # 标题式赏金不能拼 label: 查询 —— GitHub 会把 "__title__" 当成一个字面标签名，
+    # 查询照常返回 200、issueCount 恒为 0，是那种「不报错但也没查对」的静默失效。
+    if label == TITLE_BOUNTY:
+        base = f"repo:{repo_name} type:issue bounty in:title"
+    else:
+        esc = label.replace('"', '\\"')
+        base = f'repo:{repo_name} label:"{esc}" type:issue'
 
     try:
-        opened = count("state:open")
-        # 坑：`reason:not planned` 带空格必须加引号，否则 GitHub **不报错**、
-        # 直接返回 total_count=0 —— 于是「被拒的」全被算成「已兑现」，
-        # 付款历史被静默抬高。用下划线写法 `not_planned`，不依赖引号转义。
-        completed = count("state:closed reason:completed")
-        rejected = count("state:closed reason:not_planned")
+        data = graphql(_GQL_SEARCH, {"o": f"{base} state:open", "c": f"{base} state:closed"})
+        opened = int(data["open"]["issueCount"])
+        closed = data["closed"]
+        total_closed = int(closed["issueCount"])
+        mc = mr = sc = 0
+        for node in closed.get("nodes") or []:
+            closer = None
+            tl = (node.get("timelineItems") or {}).get("nodes") or []
+            if tl:
+                closer = ((tl[0] or {}).get("actor") or {}).get("login")
+            author = ((node.get("author") or {}).get("login"))
+            if closer and author and closer != author:
+                if node.get("stateReason") == "COMPLETED":
+                    mc += 1
+                else:
+                    mr += 1
+            else:
+                sc += 1
     except Exception as e:
         print(f"  [付款历史] {repo_name}: {type(e).__name__}", file=sys.stderr)
         _pay_cache[key] = empty
         return empty
 
-    res = {"open": opened, "completed": completed, "rejected": rejected, "ok": True}
+    res = {"open": opened, "maint_completed": mc, "maint_rejected": mr,
+           "self_closed": sc, "ok": True,
+           "capped": total_closed > _GQL_CLOSED_CAP}
     _pay_cache[key] = res
     return res
 
@@ -394,11 +501,21 @@ RE_TESTISH = re.compile(
 # 注意 intern 不在里面：Algora 的 [Intern] 任务是真实赏金（只是面向新人），
 # 把它排除会把一整类能做的活筛掉。
 RE_BOT_LABEL = re.compile(r"(wildcard|automated|mirror|synthetic)", re.I)
+# 但「没写金额」的 bounty 要单独降一档 —— 详见 score_one 里的 amount_gate。
 EXCLUDE_PHRASES = [
     "no real value", "test eth", "faucet", "not be reviewed", "not reviewed",
     "automated ci", "mirror notice", "synthetic data", "for testing purposes",
 ]
 LANG_BONUS = {"python": 3, "javascript": 3, "typescript": 3, "go": 1, "rust": 1}
+
+
+# 连金额都不写的「赏金」，通常是在招人干活而不是在付钱。
+# 实测 hanzoai/* 的 [Intern] 系列：label 只有 bounty+intern，正文是 onboarding
+# 指南 + 一个 hanzo.ai/bounty 的首页链接，从头到尾没写一个数字。
+# 它们靠「0 评论 + 刚发 + 仓库活跃」白拿 53 分，挤掉了真正标了价的活。
+# 处理办法不是把它们判成农场（它们确实在招人，只是不付钱给做任务的人），
+# 而是给整类加一个排序前缀，让「写了金额」的永远排在它们前面。
+AMOUNT_GATE_CAP = 45.0
 
 
 # ---------------------------------------------------------------- 判定
@@ -473,6 +590,17 @@ def score_one(issue, repo, siblings, payout=None):
     else:
         comp = 0.0
 
+    # 但「没人评论」有两种含义：机会好，或者根本没人信这事能成。
+    # 后者可以测：开出成百上千个赏金、却一条维护者确认的成交都没有。
+    # 实测 bad-antics/lateralus-lang：283 个开着、15 条关闭全是作者自己关、
+    # 每条 0 评论 —— 它靠「0 评论」白吃 20 分竞争分，排进了前五。
+    # 这不是竞争小，是没人打算碰。所以付款历史已知且极差时，竞争分不能给满。
+    if payout is not None and payout.get("ok"):
+        maint_ok = payout.get("maint_completed", 0)
+        open_pile = payout.get("open", 0)
+        if maint_ok == 0 and open_pile >= 20:
+            comp = min(comp, 6.0)
+
     # 3) 新鲜度 0-12（3-14 天甜蜜区）
     if age < 1:
         fresh = 5.0
@@ -522,7 +650,10 @@ def score_one(issue, repo, siblings, payout=None):
         payout_score, payout_note = 9.0, "未查"
     else:
         payout_score, payout_note = pay_score(
-            payout.get("open", 0), payout.get("completed", 0), payout.get("rejected", 0)
+            payout.get("open", 0),
+            payout.get("maint_completed", 0),
+            payout.get("maint_rejected", 0),
+            payout.get("self_closed", 0),
         )
 
     total = pay + comp + fresh + health + feas + payout_score
@@ -533,9 +664,31 @@ def score_one(issue, repo, siblings, payout=None):
     elif verdict == "SUSPECT":
         total = min(total, 30.0)
 
+    # 「写没写金额」不进分数，只进排序档次。
+    # 一开始试过直接封顶 45 分，结果前 12 名全并列 45.0 —— 区分度被削平了，
+    # 等于用一个更糟的问题换掉原来的问题。它该影响的是「谁先被看到」，
+    # 不是「这条本来值多少分」。
+    # tier=0 写了金额，tier=1 没写。排序时 tier 优先，同档内比分数。
+    tier = 0 if amt > 0 else 1
+
+    # 「这个项目到底付过钱没有」也进档次，理由同上：它是前提，不是加分项。
+    # 实测 bad-antics/lateralus-lang：283 个开着、15 条关闭全是作者自己关、
+    # 零维护者确认 —— 满分 100 的维度里它只被扣了 17.5 分，
+    # 于是三条 $10/$25 的小活仍然排进前五，把真付钱的项目挤下去了。
+    # 一个从来没兑现过的项目，写明 $5000 也只是个愿望。
+    zero_payout = (
+        payout is not None
+        and payout.get("ok", True)
+        and payout.get("maint_completed", 0) == 0
+        and payout.get("self_closed", 0) >= 3
+    )
+    if zero_payout:
+        tier += 1
+
     return {
         "score": round(max(0.0, min(100.0, total)), 1),
         "raw": round(pay + comp + fresh + health + feas + payout_score, 1),
+        "tier": tier,
         "verdict": verdict,
         "hits": hits,
         "payable": PAYABLE_HINT[verdict],
@@ -558,6 +711,16 @@ def score_one(issue, repo, siblings, payout=None):
 # ---------------------------------------------------------------- 输出
 
 TAG = {"REAL": "真", "SUSPECT": "疑", "FARM": "假"}
+
+
+def sort_key(row):
+    """排序：先按「写没写金额」分档，再比分数，最后同分按天序。
+
+    分数本身不动，只改顺序。这样表格里的分数仍然可读、可比，
+    而真正能直接换成钱的那些会排在前面。
+    """
+    m = row["meta"]
+    return (m.get("tier", 1), -m["score"], m["age_days"])
 
 
 def render(rows, top):
@@ -604,12 +767,13 @@ def render(rows, top):
 def write_csv(rows, path):
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["score", "verdict", "payable", "repo", "number", "title",
+        w.writerow(["score", "tier", "verdict", "payable", "repo", "number", "title",
                     "amount_usd", "comments", "age_days", "language", "stars",
                     "history", "history_note", "hits", "url"])
         for r in rows:
             m = r["meta"]
-            w.writerow([m["score"], m["verdict"], m["payable"], r["repo"], r["number"],
+            w.writerow([m["score"], m.get("tier", 1), m["verdict"], m["payable"],
+                        r["repo"], r["number"],
                         r["title"], m["amount"], m["comments"], m["age_days"],
                         m["lang"], m["stars"],
                         m.get("history", ""), m.get("history_note", ""),
@@ -633,6 +797,8 @@ def load_csv(path):
                 "url": d.get("url", ""),
                 "meta": {
                     "score": float(d.get("score") or 0),
+                    "tier": int(float(d.get("tier") or 0)) if d.get("tier") else (
+                        0 if float(d.get("amount_usd") or 0) > 0 else 1),
                     "verdict": d.get("verdict") or "SUSPECT",
                     "payable": d.get("payable") or "",
                     "amount": float(d.get("amount_usd") or 0),
@@ -645,7 +811,7 @@ def load_csv(path):
                     "hits": [h for h in (d.get("hits") or "").split("; ") if h],
                 },
             })
-    rows.sort(key=lambda r: -r["meta"]["score"])
+    rows.sort(key=sort_key)
     return rows
 
 
@@ -837,21 +1003,25 @@ def post_process(rows):
 # ---------------------------------------------------------------- 付款历史补查
 #
 # 为什么要单独一步、而不是在 score_one 里顺手查：
-# 每查一个仓库要 3 次 search 请求（开着的 / 已完成的 / 被拒的），
-# 而 search 只给 30 次/分钟。直接对所有仓库查，一轮就是几百次请求，
-# 不但慢，还会把额度烧光。
-#
-# 所以顺序是：先按「不含付款历史」的分排一遍 → 只对最前面的候选查 →
+# 先按「不含付款历史」的分排一遍 → 只对最前面的候选查 →
 # 拿真数据重算 → 再排一遍。没查到的那些保留「未查」，不给假分数。
+#
+# 走 GraphQL：一次请求同时拿到 open 数和「谁关的」，且不吃 search 额度
+# （search 只有 30/分钟，查十几个仓库就见底；graphql 是 5000/小时）。
 
 MAX_ENRICH_ISSUES = 40   # 只补查最靠前的这么多条
-MAX_ENRICH_REPOS = 18    # 最多查这么多个仓库（18 × 3 = 54 次请求）
+MAX_ENRICH_REPOS = 18    # 最多查这么多个仓库
 
 
 def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
                   limit_repos=MAX_ENRICH_REPOS, quiet=False):
     """给排在前面的候选补上「付款历史」这一维，原地更新 meta。"""
     if not issue_by_key:
+        return rows
+    if not _TOKEN:
+        if not quiet:
+            print("  [付款历史] 没有 GITHUB_TOKEN，跳过这一维（GraphQL 需要 token）",
+                  file=sys.stderr)
         return rows
 
     pending = [r for r in rows if r["meta"]["verdict"] != "FARM"][:limit_issues]
@@ -875,18 +1045,20 @@ def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
         return rows
 
     if not quiet:
-        print(f"  补查付款历史：{len(order)} 个仓库 × 3 次 = {len(order) * 3} 次请求",
-              file=sys.stderr)
+        print(f"  补查付款历史：{len(order)} 个仓库 × 1 次 GraphQL", file=sys.stderr)
 
     lookup = {}
     for repo_name, label in order:
         hist = pay_history(repo_name, label)
         if hist.get("ok"):
             lookup[repo_name] = hist
-        if not quiet:
-            print(f"     {repo_name:<40} 关过 {hist['completed'] + hist['rejected']:>3}"
-                  f"  兑现 {hist['completed']:>3}", file=sys.stderr)
-        time.sleep(2.2)  # 30 次/分钟 → 保守一点
+            if not quiet:
+                print(f"     {repo_name:<40} 维护者确认 {hist['maint_completed']:>3}"
+                      f" / 自关 {hist['self_closed']:>3}"
+                      f"{'  (样本已截断)' if hist['capped'] else ''}", file=sys.stderr)
+        elif not quiet:
+            print(f"     {repo_name:<40} 查询失败，保留「未查」", file=sys.stderr)
+        time.sleep(0.4)  # graphql 5000/小时，不用省
 
     if not lookup:
         return rows
@@ -976,7 +1148,7 @@ def main():
         })
 
     # 第一轮排序：此时「付款历史」还是中性分，只用来决定先查谁
-    rows.sort(key=lambda r: (-r["meta"]["score"], r["meta"]["age_days"]))
+    rows.sort(key=sort_key)
 
     # 补查最靠前那批仓库的付款历史，然后重算分数
     if not args.no_history:
@@ -986,7 +1158,7 @@ def main():
         print("  [跳过] --no-history：不查付款历史", file=sys.stderr)
 
     rows = post_process(rows)
-    rows.sort(key=lambda r: (-r["meta"]["score"], r["meta"]["age_days"]))
+    rows.sort(key=sort_key)
     if args.real_only:
         rows = [r for r in rows if r["meta"]["verdict"] != "FARM"]
 
