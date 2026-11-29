@@ -1,5 +1,7 @@
 # bounty-scout
 
+[![tests](https://github.com/BLDT-36/xqqcs/actions/workflows/tests.yml/badge.svg)](https://github.com/BLDT-36/xqqcs/actions/workflows/tests.yml)
+
 给 GitHub 开源赏金任务打分的小工具。**它回答的不是「有哪些 bounty」，而是「哪条值得花两小时」。**
 
 绝大部分赏金扫描器只做一件事：把带 `bounty` 标签的 issue 列出来。
@@ -39,6 +41,30 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --recheck --repor
 未认证的 GitHub API 限额是 **搜索 10 次/分钟**、**core 60 次/小时**。
 脚本默认 4 个查询、每个 30 条，并在查询之间 sleep 7 秒。配 `GITHUB_TOKEN` 可以放宽，
 但脚本本身不读环境变量里的 token——这是有意的，避免把凭证带进日志。
+
+## 一分钟看效果
+
+不用联网，仓库里带了一份真实扫描结果（113 条，2026-11-28 抓的）：
+
+```bash
+python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
+```
+
+输出长这样：
+
+```
+共 113 条  ·  真实 30 / 存疑 80 / 农场 3
+
+#   判  分      赏金        评论   天     语言         任务
+------------------------------------------------------------------
+1   真  70.5   $50       0    0.4   TypeScrip  [Bug Bounty] Empty offline CSV cache raises unhandle
+      └ Ayush441-python/AUREN#389
+2   真  67.5   $11       0    0.6   TypeScrip  [Bug bounty] SDK (PJS, Dedot): dry run loses the fai
+      └ paraspell/xcm-tools#2713
+```
+
+那批数据里，面值加起来三千多美元，但按判定过一遍只剩三成是真的。
+`--report 报告.md` 会把这份结果写成人话报告，包含「给不懂代码的人的五条自检清单」。
 
 ## 打分逻辑
 

@@ -603,10 +603,15 @@ def post_process(rows):
 # ---------------------------------------------------------------- 主流程
 
 def main():
-    # 终端编码不支持中文时不要崩，退化成替换字符即可
+    # 编码处理：
+    #   交互终端 -> 保持系统默认编码（Windows 是 GBK），只把无法编码的字符替换掉，别崩；
+    #   重定向到文件/管道 -> 强制 UTF-8，否则在 Linux/macOS 或 CI 里读出来是乱码。
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(errors="replace")
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
 
