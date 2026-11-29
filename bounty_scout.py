@@ -350,7 +350,7 @@ query($o:String!,$c:String!){
     issueCount
     nodes{
       ... on Issue{
-        number stateReason
+        number stateReason closedAt
         author{login}
         timelineItems(itemTypes:[CLOSED_EVENT], last:1){
           nodes{ ... on ClosedEvent{ actor{login} } }
@@ -364,20 +364,64 @@ query($o:String!,$c:String!){
 # 大于 100 就说明样本被截断了 —— 打分会失真，但至少方向对。
 _GQL_CLOSED_CAP = 100
 
+# 复核用：最近 DRY_DAYS 天内关掉的赏金里，有没有维护者确认的成交。
+# 只要「有」，就说明这个项目还在付钱；不需要知道具体是哪天。
+_GQL_RECENT = """
+query($q:String!){
+  search(query:$q, type:ISSUE, first:30){
+    issueCount
+    nodes{
+      ... on Issue{
+        number stateReason closedAt
+        author{login}
+        timelineItems(itemTypes:[CLOSED_EVENT], last:1){
+          nodes{ ... on ClosedEvent{ actor{login} } }
+        }
+      }
+    }
+  }
+}
+"""
+
+# 第二张图：这个仓库**最后一次付钱**是什么时候。
+#
+# 为什么不能只看「过去付过钱」：那是累计量，一个两年前火过的项目累计数字永远好看。
+# 实测 hyperlane-xyz/hyperlane-monorepo：维护者亲手关过 18 条 completed bounty（真付过），
+# 但**最后一次是 249 天前**；同期它的 issue 队列非常活跃（1.5 天前还在关 issue），
+# 只是关的都是普通 issue，赏金 issue 一条都不碰 —— 49 条开着，2026 年零维护者回复。
+#
+# 对照同一批数据：
+#   paraspell/xcm-tools         94 条维护者确认，最后一次 5 天前   -> 活着
+#   FreezingMoon/AncientBeast    9 条维护者确认，最后一次 4 天前   -> 活着（但付自家代币）
+#   riteshbonthalakoti/HELPDESK 29 条维护者确认，最后一次 176 天前 -> 停了
+#   hyperlane-xyz/*             18 条维护者确认，最后一次 249 天前 -> 停了
+#
+# 所以判据是「最近一次维护者确认成交距今多久」，不是「累计多少条」。
+# 这个数不需要额外请求 —— pay_history 已经在翻关闭记录了，顺手就能算出来。
+#
+# 超过这个天数没有新的成交，就认为这个项目的赏金已经停了。
+# 120 天：四个月。低于这个数可能是维护者忙、在攒批次、等审计；
+# 超过四个月没有任何一条被确认，就不该指望下一个 PR 会遇到活人。
+DRY_DAYS = 120
+
 
 def pay_history(repo_name, label):
     """查一个仓库的赏金兑现历史。一次 GraphQL 请求，带缓存。
 
-    返回 {"open","maint_completed","maint_rejected","self_closed","ok","capped"}
+    返回 {"open","maint_completed","maint_rejected","self_closed","ok","capped","last_paid_days"}
     ok=False 表示这次没查到（无 token / 额度 / 网络 / GraphQL 报错），
     打分时按「无数据」处理 —— 宁可不知道，也不要拿猜当成查过。
+
+    last_paid_days：最近一次「维护者亲手关的 completed」距今几天，没付过就是 None。
+    这个数不需要额外请求，翻关闭记录时顺手算出来 —— 见 DRY_DAYS 那段注释。
     """
     key = (repo_name, label)
     if key in _pay_cache:
         return _pay_cache[key]
 
     empty = {"open": 0, "maint_completed": 0, "maint_rejected": 0,
-             "self_closed": 0, "ok": False, "capped": False}
+             "self_closed": 0, "ok": False, "capped": False,
+             "last_paid_days": None}
     if not label:
         _pay_cache[key] = empty
         return empty
@@ -391,11 +435,12 @@ def pay_history(repo_name, label):
         base = f'repo:{repo_name} label:"{esc}" type:issue'
 
     try:
-        data = graphql(_GQL_SEARCH, {"o": f"{base} state:open", "c": f"{base} state:closed"})
+        data = graphql(_GQL_SEARCH, {"o": f"{base} state:open", "c": f"{base} state:closed sort:updated-desc"})
         opened = int(data["open"]["issueCount"])
         closed = data["closed"]
         total_closed = int(closed["issueCount"])
         mc = mr = sc = 0
+        last_paid = None
         for node in closed.get("nodes") or []:
             closer = None
             tl = (node.get("timelineItems") or {}).get("nodes") or []
@@ -405,6 +450,12 @@ def pay_history(repo_name, label):
             if closer and author and closer != author:
                 if node.get("stateReason") == "COMPLETED":
                     mc += 1
+                    # 顺手记下最近一次真成交距今多久 —— 这是判断「还活着吗」的唯一硬指标
+                    closed_at = node.get("closedAt")
+                    if closed_at:
+                        d = days_old(closed_at)
+                        if last_paid is None or d < last_paid:
+                            last_paid = d
                 else:
                     mr += 1
             else:
@@ -416,7 +467,44 @@ def pay_history(repo_name, label):
 
     res = {"open": opened, "maint_completed": mc, "maint_rejected": mr,
            "self_closed": sc, "ok": True,
-           "capped": total_closed > _GQL_CLOSED_CAP}
+           "capped": total_closed > _GQL_CLOSED_CAP,
+           "last_paid_days": last_paid}
+
+    # 样本可能骗人，所以要复核一次。
+    #
+    # 翻的是「前 100 条关闭记录」，而 GitHub 默认按相关度排，不保证按关闭时间。
+    # 一个活跃仓库一个月关几十条 issue，三个月前那笔成交就被挤到 100 条之外了，
+    # 于是「最后一次 5 天前」被算成「最后一次 200 天前」—— 一个活项目被判死。
+    #
+    # 只在采样显示「停了」时才多问一次，而且问的是**有无**，不是次数：
+    # 用 closed:>=日期 限定窗口，数是 0 就是真没有。
+    # 多数仓库走不到这一步，所以不会给正常扫描加多少请求。
+    if last_paid is None or last_paid > DRY_DAYS:
+        cutoff = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+                  - dt.timedelta(days=DRY_DAYS)).strftime("%Y-%m-%d")
+        try:
+            chk = graphql(_GQL_RECENT, {"q": f"{base} state:closed closed:>={cutoff}"})
+            if int(chk["search"]["issueCount"]) > 0:
+                # 窗口内确实有关闭记录，但还是得确认是维护者关的
+                fresh_paid = False
+                for node in chk["search"].get("nodes") or []:
+                    closer = None
+                    tl = (node.get("timelineItems") or {}).get("nodes") or []
+                    if tl:
+                        closer = ((tl[0] or {}).get("actor") or {}).get("login")
+                    author = ((node.get("author") or {}).get("login"))
+                    if (closer and author and closer != author
+                            and node.get("stateReason") == "COMPLETED"):
+                        fresh_paid = True
+                        break
+                if fresh_paid:
+                    # 只知道「窗口内有」，具体几天前不知道 —— 按窗口边界给个上界，
+                    # 够用：打分只关心「是不是还在 DRY_DAYS 之内」。
+                    res["last_paid_days"] = float(DRY_DAYS)
+                    res["last_paid_rough"] = True
+        except Exception as e:
+            print(f"  [复核] {repo_name}: {type(e).__name__}", file=sys.stderr)
+
     _pay_cache[key] = res
     return res
 
@@ -559,6 +647,7 @@ def score_one(issue, repo, siblings, payout=None):
 
     payout 传 None 表示这次拿不到付款历史（离线、额度用尽），那一维给中性分，
     不奖不罚 —— 宁可不知道，也不要拿「猜」当成「查过」。
+
     """
     title = issue.get("title") or ""
     body = issue.get("body") or ""
@@ -634,6 +723,31 @@ def score_one(issue, repo, siblings, payout=None):
         else:
             health += 1.6
 
+    # 但「还在推代码」不等于「赏金还有人付」。
+    # 实测 hyperlane-xyz/hyperlane-monorepo：pushed_at 两天前（健康拿满 6.5 分），
+    # 可最后一条维护者确认的赏金是 **249 天前**，49 条 open 里 2026 年零人回复。
+    # 代码在写 = 有人在为产品干活；赏金有人确认成交 = 有人会为你这一单掏钱。
+    # 后者才决定你做完拿不拿得到钱。
+    #
+    # 一开始我用「issue 队列最近有没有人关」当判据，实测无效：
+    # hyperlane 队列 1.5 天前还在关 issue（天天在关），赏金却 249 天没动过。
+    # 它关的是别的 issue —— 队列活跃 ≠ 赏金在发。
+    if payout is not None and payout.get("ok", True):
+        last_paid = payout.get("last_paid_days")
+        if last_paid is None:
+            # 截断时只能看到最近的 100 条，看不到不代表没有
+            activity_note = "样本里没有成交" if payout.get("capped") else "从没付过"
+        elif last_paid > DRY_DAYS:
+            health *= 0.35
+            activity_note = f"最后一次 {int(last_paid)} 天前"
+        elif last_paid > DRY_DAYS / 2:
+            health *= 0.7
+            activity_note = f"最后一次 {int(last_paid)} 天前"
+        else:
+            activity_note = f"最后一次 {int(last_paid)} 天前"
+    else:
+        activity_note = "未查"
+
     # 5) 可做性 0-11
     feas = 0.0
     if re.search(r"`[^`\n]+\.(py|js|ts|go|rs|md|java|rb)`|(?:in|at)\s+`?[\w/.-]+\.\w{1,4}`?", body):
@@ -685,6 +799,20 @@ def score_one(issue, repo, siblings, payout=None):
     if zero_payout:
         tier += 1
 
+    # 「这个项目还在不在付钱」也是前提，不是加分项。
+    # 一个四个月没有过任何一笔维护者确认成交的项目，赏金写得再高也只是历史。
+    # 单独降一档：它和 zero_payout 是两件事
+    # （从没付过 vs 付过但现在停了，后者至少说明流程是通的）。
+    last_paid = (payout.get('last_paid_days')
+                if (payout is not None and payout.get('ok', True)) else None)
+    if (last_paid is None and payout is not None and payout.get('ok', True)
+            and payout.get('maint_completed', 0) > 0):
+        # 有成交记录却算不出最近一次（capped 时样本不全），不罚，只当不知道
+        last_paid = None
+    dry_project = last_paid is not None and last_paid > DRY_DAYS
+    if dry_project:
+        tier += 1
+
     return {
         "score": round(max(0.0, min(100.0, total)), 1),
         "raw": round(pay + comp + fresh + health + feas + payout_score, 1),
@@ -699,6 +827,7 @@ def score_one(issue, repo, siblings, payout=None):
         "feasibility": round(feas, 1),
         "history": round(payout_score, 1),
         "history_note": payout_note,
+        "activity_note": activity_note,
         "amount": amt,
         "age_days": round(age, 1),
         "comments": comments,
@@ -760,7 +889,9 @@ def render(rows, top):
             f"  {m['score']:>5}  {TAG[m['verdict']]} = 赏金{m['payout']:>4} + 竞争{m['competition']:>4}"
             f" + 新鲜{m['freshness']:>4} + 健康{m['health']:>4} + 可做{m['feasibility']:>4}"
             f" + 兑现{m.get('history', 0):>4}"
-            f"{'  (' + m.get('history_note', '') + ')' if m.get('history_note') else ''}{cap}"
+            f"{'  (' + m.get('history_note', '') + ')' if m.get('history_note') else ''}"
+            f"{'  [付款 ' + m.get('activity_note', '') + ']' if m.get('activity_note') and m.get('activity_note') != '未查' else ''}"
+            f"{cap}"
         )
 
 
@@ -769,7 +900,7 @@ def write_csv(rows, path):
         w = csv.writer(f)
         w.writerow(["score", "tier", "verdict", "payable", "repo", "number", "title",
                     "amount_usd", "comments", "age_days", "language", "stars",
-                    "history", "history_note", "hits", "url"])
+                    "history", "history_note", "activity_note", "hits", "url"])
         for r in rows:
             m = r["meta"]
             w.writerow([m["score"], m.get("tier", 1), m["verdict"], m["payable"],
@@ -777,6 +908,7 @@ def write_csv(rows, path):
                         r["title"], m["amount"], m["comments"], m["age_days"],
                         m["lang"], m["stars"],
                         m.get("history", ""), m.get("history_note", ""),
+                        m.get("activity_note", ""),
                         "; ".join(m["hits"]), r["url"]])
     print(f"\n[csv] {path}")
 
@@ -808,6 +940,7 @@ def load_csv(path):
                     "stars": int(float(d.get("stars") or 0)),
                     "history": hist,
                     "history_note": d.get("history_note") or "",
+                    "activity_note": d.get("activity_note") or "",
                     "hits": [h for h in (d.get("hits") or "").split("; ") if h],
                 },
             })

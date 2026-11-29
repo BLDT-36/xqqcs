@@ -418,6 +418,60 @@ class TestScoreOne(unittest.TestCase):
                                  "maint_rejected": 0, "self_closed": 15})
         self.assertEqual(m["tier"], 2)
 
+    # ---- 代码在写 != 赏金还在付（hyperlane 实测）----
+    #
+    # 判据从「issue 队列最近有没有人关」换成「最后一次维护者确认成交是多久以前」。
+    # 前者实测无效：hyperlane 队列 1.5 天前还在关 issue，赏金却 249 天没动过。
+
+    def test_dry_project_drops_tier(self):
+        # 真付过钱（18 条维护者确认），但最后一笔在 249 天前
+        # 实测 hyperlane-xyz/hyperlane-monorepo：pushed_at 两天前，赏金已停摆
+        m = bs.score_one(self._issue(), self._repo(), 1,
+                         payout={"open": 49, "maint_completed": 18,
+                                 "maint_rejected": 7, "self_closed": 12,
+                                 "last_paid_days": 249.0})
+        self.assertEqual(m["tier"], 1)
+
+    def test_live_project_keeps_top_tier(self):
+        # 实测 paraspell/xcm-tools：94 条维护者确认，最后一笔 5 天前
+        m = bs.score_one(self._issue(), self._repo(), 1,
+                         payout={"open": 166, "maint_completed": 94,
+                                 "maint_rejected": 0, "self_closed": 3,
+                                 "last_paid_days": 5.0})
+        self.assertEqual(m["tier"], 0)
+
+    def test_payout_unknown_does_not_change_tier(self):
+        # 没查到（离线 / 无 token）不该被扣分 —— 不知道不等于很差
+        base = bs.score_one(self._issue(), self._repo(), 1)
+        failed = bs.score_one(self._issue(), self._repo(), 1,
+                              payout={"open": 0, "maint_completed": 0,
+                                      "maint_rejected": 0, "self_closed": 0,
+                                      "ok": False, "last_paid_days": None})
+        self.assertEqual(base["tier"], failed["tier"])
+        self.assertEqual(base["score"], failed["score"])
+
+    def test_dry_project_reduces_health(self):
+        # 健康维本来给满（刚推过代码、star 数漂亮），但赏金停了就要打折
+        live = bs.score_one(self._issue(), self._repo(pushed_days=2), 1,
+                            payout={"open": 10, "maint_completed": 20,
+                                    "maint_rejected": 1, "self_closed": 2,
+                                    "last_paid_days": 5.0})
+        dry = bs.score_one(self._issue(), self._repo(pushed_days=2), 1,
+                           payout={"open": 10, "maint_completed": 20,
+                                   "maint_rejected": 1, "self_closed": 2,
+                                   "last_paid_days": 300.0})
+        self.assertLess(dry["health"], live["health"])
+
+    def test_zero_payout_alone_is_enough(self):
+        # 「从没兑现过」本身就是「停了」，不该再叠一档 —— 两者是同一个事实的两种说法。
+        # 实测 bad-antics/lateralus-lang：283 个开着、15 条全是作者自关、零维护者确认。
+        m = bs.score_one(self._issue(title="[bounty] x, $25", days=1),
+                         self._repo(), 1,
+                         payout={"open": 283, "maint_completed": 0,
+                                 "maint_rejected": 0, "self_closed": 15,
+                                 "last_paid_days": None})
+        self.assertEqual(m["tier"], 1)
+
 
 class TestDaysOld(unittest.TestCase):
     def test_bad_input_is_large(self):
