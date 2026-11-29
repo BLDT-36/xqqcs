@@ -218,17 +218,26 @@ def repo_info(full_name):
 
 _RE_BOUNTY_LABEL = re.compile(r"bounty|reward|\bpaid\b|💎|💰", re.I)
 
+# 有些仓库不用标签、而是把赏金写在标题里（`[bounty] ...`）。
+# 实测 bad-antics/lateralus-lang：按标签查 closed = 0，按标题查 closed = 15 —— 同一个仓库，
+# 差了一个量级。只认标签会把这类项目整批判成「无成交记录」。
+TITLE_BOUNTY = "__title__"
+_RE_TITLE_BOUNTY = re.compile(r"\[(?:bounty|赏金)\]", re.I)
+
 _pay_cache = {}
 
 
-def bounty_label_of(labels):
-    """从一个 issue 的标签里挑出 bounty 类标签名，没有就返回 None。
+def bounty_label_of(labels, title=""):
+    """找出这条 issue 是靠什么标记赏金的：标签名 / TITLE_BOUNTY / None。
 
     只有认得出来才去查历史 —— 宁可这维给中性分，也不拿无关标签凑数。
+    标签优先（更精确），标签里认不出再看标题。
     """
     for name in labels or []:
         if _RE_BOUNTY_LABEL.search(name or ""):
             return name
+    if _RE_TITLE_BOUNTY.search(title or ""):
+        return TITLE_BOUNTY
     return None
 
 
@@ -279,14 +288,22 @@ def pay_history(repo_name, label):
         return empty
 
     def count(extra):
-        q = f'repo:{repo_name} label:"{label}" type:issue {extra}'.strip()
+        # 标题式赏金不能拼 label: 查询——GitHub 会把 "__title__" 当成一个字面标签名，
+        # 查询照常返回 200、total_count 恒为 0，是那种「不报错但也没查对」的静默失效。
+        if label == TITLE_BOUNTY:
+            q = f'repo:{repo_name} type:issue bounty in:title {extra}'.strip()
+        else:
+            q = f'repo:{repo_name} label:"{label}" type:issue {extra}'.strip()
         data = api_get("/search/issues", {"q": q, "per_page": 1})
         return int(data.get("total_count", 0))
 
     try:
         opened = count("state:open")
+        # 坑：`reason:not planned` 带空格必须加引号，否则 GitHub **不报错**、
+        # 直接返回 total_count=0 —— 于是「被拒的」全被算成「已兑现」，
+        # 付款历史被静默抬高。用下划线写法 `not_planned`，不依赖引号转义。
         completed = count("state:closed reason:completed")
-        rejected = count("state:closed reason:not planned")
+        rejected = count("state:closed reason:not_planned")
     except Exception as e:
         print(f"  [付款历史] {repo_name}: {type(e).__name__}", file=sys.stderr)
         _pay_cache[key] = empty
@@ -847,7 +864,8 @@ def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
         if len(order) >= limit_repos:
             break
         label = bounty_label_of(
-            [l.get("name", "") for l in (issue_by_key.get((r["repo"], r["number"])) or {}).get("labels", [])]
+            [l.get("name", "") for l in (issue_by_key.get((r["repo"], r["number"])) or {}).get("labels", [])],
+            (issue_by_key.get((r["repo"], r["number"])) or {}).get("title", ""),
         )
         if label:
             seen.add(r["repo"])

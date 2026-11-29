@@ -243,6 +243,29 @@ class TestBountyLabel(unittest.TestCase):
         self.assertEqual(bs.bounty_label_of(["BOUNTY"]), "BOUNTY")
 
 
+class TestTitleBounty(unittest.TestCase):
+    """有些仓库把赏金写在标题里而不是标签里。实测 lateralus-lang：
+    按标签查 closed=0，按标题查 closed=15 —— 只认标签会把这类项目整批误判。"""
+
+    def test_title_marker_detected(self):
+        self.assertEqual(
+            bs.bounty_label_of(["bug"], "[bounty] derivative(x / scale) returns zero"),
+            bs.TITLE_BOUNTY,
+        )
+
+    def test_title_marker_case_insensitive(self):
+        self.assertEqual(bs.bounty_label_of([], "[BOUNTY] fix parser"), bs.TITLE_BOUNTY)
+
+    def test_label_wins_over_title(self):
+        # 标签更精确，能认出来就别退到标题
+        self.assertEqual(bs.bounty_label_of(["💰 Bounty"], "[bounty] x"), "💰 Bounty")
+
+    def test_plain_title_is_not_a_bounty(self):
+        self.assertIsNone(bs.bounty_label_of(["bug"], "Parser crashes on empty input"))
+        # 光有 "bounty" 这个词、没有方括号标记，也认不出是真的赏金
+        self.assertIsNone(bs.bounty_label_of([], "add bounty docs"))
+
+
 class TestScoreOne(unittest.TestCase):
     def _issue(self, title="Fix the parser, $100", body="See `src/parse.py` line 12.",
                comments=1, days=5, labels=None):
