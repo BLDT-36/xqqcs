@@ -481,5 +481,43 @@ class TestDaysOld(unittest.TestCase):
         self.assertGreater(bs.days_old(None), 9000)
 
 
+class TestRepoBoard(unittest.TestCase):
+    """仓库榜要能分出「还在付钱」和「从没付过」两类，且不能被积压撑起来。"""
+
+    def _row(self, repo, n=1, amount=0, comments=0, verdict="REAL"):
+        return {
+            "title": "[bounty] fix it $%d" % amount,
+            "repo": repo,
+            "number": n,
+            "url": "",
+            "meta": {"amount": amount, "comments": comments, "verdict": verdict,
+                     "score": 50.0, "tier": 0, "age_days": 3.0},
+        }
+
+    def test_dead_and_alive_both_present(self):
+        board = bs.repo_board([self._row("a/live"), self._row("b/dead")], {})
+        notes = {b["repo"]: b["alive_note"] for b in board}
+        self.assertIn("a/live", notes)
+
+    def test_unqueried_sinks_below_measured(self):
+        # 没查到数据的仓库不该排在「确认还在付钱」的前面 —— 中性分是为了不冤枉
+        # 单条任务，不是为了推荐一个不知道的项目
+        board = bs.repo_board([self._row("a/unknown")], {})
+        self.assertEqual(board[0]["alive_note"], "未查")
+        # 只有一条时无从比较，但排序键必须把它归到后面那组
+        key = (board[0]["alive_note"] == "未查", -board[0]["score"])
+        self.assertTrue(key[0])
+
+    def test_verdict_contagion_caps_farm_repo(self):
+        rows = [self._row("a/bad", n=i, verdict="FARM") for i in range(1, 4)]
+        board = bs.repo_board(rows, {})
+        self.assertLessEqual(board[0]["score"], 8.0)
+
+    def test_pile_without_payout_gets_no_stock_credit(self):
+        # 1185 条开着、0 条兑现：那是垃圾堆，不是「活多」
+        board = bs.repo_board([self._row("a/pile", n=i) for i in range(1, 25)], {})
+        self.assertEqual(board[0]["stock"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

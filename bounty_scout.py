@@ -1209,6 +1209,160 @@ def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
     return rows
 
 
+# ---------------------------------------------------------------- 仓库视角
+
+# 按「单条任务」排名有个结构性缺陷：垃圾仓库会一直占前排。
+#
+# 实测：一次扫描的前 12 名里，`IES-BoilerRoom` 占 4 条、`Ayush441-python/AUREN`
+# 占 1 条、`madin-ll/bounty-pipeline-e2e-verify` 占 1 条 —— 六条来自三个不该碰的仓库，
+# 而它们排这么前是因为「新 + 零评论」在单条打分里等于高分。
+#
+# 但真正要回答的问题不是「今天挑哪条」，是「这半年往哪个项目里投」。
+# 那个问题的答案不在一批 issue 里，在一个仓库上：它还在付钱吗、付得多不多、
+# 抢的人多不多。所以单独做一个仓库排名。
+def repo_board(rows, issue_by_key, limit=25, quiet=False):
+    """按仓库聚合，回答「往哪里投」。返回排好序的列表。"""
+    from collections import defaultdict
+
+    agg = defaultdict(lambda: {"issues": 0, "comments": 0, "amounts": [],
+                               "titles": [], "verdicts": set()})
+    for r in rows:
+        m = r["meta"]
+        a = agg[r["repo"]]
+        a["issues"] += 1
+        a["comments"] += m.get("comments", 0)
+        if m.get("amount", 0) > 0:
+            a["amounts"].append(m["amount"])
+        a["titles"].append(r["title"])
+        a["verdicts"].add(m["verdict"])
+
+    out = []
+    for repo_name, a in agg.items():
+        it = next((issue_by_key.get((repo_name, r["number"]))
+                   for r in rows if r["repo"] == repo_name), None)
+        labels = [l.get("name", "") for l in (it or {}).get("labels", [])]
+        title = (it or {}).get("title", "")
+        label = bounty_label_of(labels, title)
+        hist = pay_history(repo_name, label) if label else None
+
+        maint = (hist or {}).get("maint_completed", 0)
+        last_paid = (hist or {}).get("last_paid_days")
+        opened = (hist or {}).get("open", 0)
+        capped = (hist or {}).get("capped", False)
+
+        # 竞争：这里每条 issue 平均多少评论。仓库级比单条稳 ——
+        # 单条 0 评论可能只是还没人看见，整个仓库都 0 才是没人抢。
+        avg_comments = a["comments"] / a["issues"] if a["issues"] else 0
+
+        # 分三块：还活着吗 / 付得多吗 / 挤吗
+        if hist is None:
+            alive = 9.0
+            alive_note = "未查"
+        elif maint == 0:
+            alive = 0.0 if not capped else 2.0
+            alive_note = "从没付过" if not capped else "样本无成交"
+        elif last_paid is not None and last_paid > DRY_DAYS:
+            alive = 3.0
+            alive_note = f"最后 {int(last_paid)} 天前"
+        elif last_paid is not None:
+            alive = 20.0
+            alive_note = f"最后 {int(last_paid)} 天前"
+        else:
+            alive = 12.0
+            alive_note = "停付日期不明"
+
+        # 付得多不多：用「确认成交数」当代理。
+        # 不知道单价（每个仓库标法不同），但确认成交多的项目，
+        # 平均来看流程更顺、维护者更常人在。
+        if maint >= 40:
+            volume = 20.0
+        elif maint >= 15:
+            volume = 15.0
+        elif maint >= 5:
+            volume = 10.0
+        elif maint >= 1:
+            volume = 5.0
+        else:
+            volume = 0.0
+
+        # 挤不挤：每条 open issue 的平均评论。0 最好，>5 基本别想。
+        if avg_comments <= 0.5:
+            crowd = 15.0
+        elif avg_comments <= 2:
+            crowd = 11.0
+        elif avg_comments <= 5:
+            crowd = 6.0
+        else:
+            crowd = 0.0
+
+        # 当前有多少活可干。
+        # 这里踩过一个坑：一开始直接按「开着多少条」给分，于是
+        # freedom-winds/BountyScout（1185 条 open、0 条兑现）拿了满分 10。
+        # 1185 条开着不是「活多」，是**没人关**——那是积压，不是工作量。
+        # 判据要加一条：打开的和关掉的得是个正常比例。
+        closed_any = maint + (hist or {}).get("self_closed", 0) if hist else 0
+        if opened >= 20 and maint == 0:
+            stock = 0.0          # 一堆开着的、没人兑现过 = 垃圾堆
+        elif opened >= 10:
+            stock = 10.0
+        elif opened >= 3:
+            stock = 7.0
+        elif opened >= 1:
+            stock = 4.0
+        else:
+            stock = 0.0
+        # 开着的远多于关掉的（比如 20 开 1 关），也说明没人管
+        if stock > 0 and opened >= 10 and closed_any < opened * 0.2:
+            stock *= 0.3
+
+        score = alive + volume + crowd + stock
+
+        # 判定会传染：一个仓库里抽到的样本大半是 SUSPECT/FARM，
+        # 说明这个仓库本身有问题，不是某一条任务的问题。
+        vs = a["verdicts"]
+        if "FARM" in vs:
+            score = min(score, 8.0)
+        elif sum(1 for v in vs if v == "SUSPECT") >= 2:
+            score = min(score, 18.0)
+
+        out.append({
+            "repo": repo_name,
+            "score": round(score, 1),
+            "alive": round(alive, 1),
+            "alive_note": alive_note,
+            "volume": round(volume, 1),
+            "crowd": round(crowd, 1),
+            "stock": round(stock, 1),
+            "maint": maint,
+            "opened": opened,
+            "last_paid": last_paid,
+            "issues": a["issues"],
+            "avg_comments": round(avg_comments, 1),
+            "verdicts": a["verdicts"],
+            "capped": capped,
+            "sample_title": a["titles"][0] if a["titles"] else "",
+        })
+
+    # 「未查」不能靠 9 分中性分混进前排。
+    # 中性分是给单条任务用的（不知道就别罚那一条），
+    # 但仓库榜是用来做长期决定的，没数据就不该被推荐 —— 排到最后。
+    out.sort(key=lambda x: (x["alive_note"] == "未查", -x["score"]))
+    return out[:limit]
+
+
+def render_board(board):
+    if not board:
+        print("没有可排的仓库。")
+        return
+    print(f"\n{'仓库':<44} {'分':<6} {'成交':<5} {'开':<4} {'均评':<5} {'最后成交':<12}")
+    print("-" * 96)
+    for b in board:
+        print(f"{b['repo'][:43]:<44} {b['score']:<6} {b['maint']:<5} {b['opened']:<4} "
+              f"{b['avg_comments']:<5} {b['alive_note']:<12}")
+    print("\n分 = 还活着(20) + 付得多(20) + 不挤(15) + 有活(10)。满分 65。")
+    print("这一栏回答的是「往哪个项目长期投」，不是「今天做哪条」。")
+
+
 # ---------------------------------------------------------------- 主流程
 
 def main():
@@ -1235,6 +1389,8 @@ def main():
     ap.add_argument("--real-only", action="store_true")
     ap.add_argument("--no-history", action="store_true",
                     help="跳过付款历史补查（省请求，但会丢掉最硬的那一维）")
+    ap.add_argument("--board", action="store_true",
+                    help="按仓库排名（往哪个项目投），而不是按单条任务")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -1296,6 +1452,11 @@ def main():
         rows = [r for r in rows if r["meta"]["verdict"] != "FARM"]
 
     render(rows, args.top)
+
+    if args.board:
+        bb = repo_board(rows, issue_by_key if not args.no_history else
+                        {(repo_of(i), i.get("number")): i for i in issues})
+        render_board(bb)
 
     if args.csv:
         write_csv(rows, args.csv)
