@@ -53,7 +53,7 @@ token 只用于读公开数据，脚本不会把它写进任何输出文件或�
 
 ## 一分钟看效果
 
-不用联网，仓库里带了一份真实扫描结果（113 条，2026-11-28 抓的）：
+不用联网，仓库里带了一份真实扫描结果（115 条，2026-11-29 抓的）：
 
 ```bash
 python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
@@ -72,7 +72,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
       └ hanzoai/cloud#40
 ```
 
-那批数据里，面值加起来三千多美元，但按判定过一遍只剩三成是真的。
+那批数据里，标了金额的 22 条面值加起来三千多美元，按判定过一遍只剩一半是真的。
 `--report 报告.md` 会把这份结果写成人话报告，包含「给不懂代码的人的五条自检清单」。
 
 ## 打分逻辑
