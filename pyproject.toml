@@ -1,0 +1,14 @@
+[project]
+name = "bounty-scout"
+version = "1.0.0"
+description = "Score GitHub bounty issues by whether they are worth your time — verdict first, score second."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/BLDT-36/xqqcs"
+
+[tool.setuptools]
+py-modules = ["bounty_scout"]

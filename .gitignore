@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db
+
+# 本地输出物与个人笔记，不进仓库
+报告.md
+实测结论.md
+启动计划.md
