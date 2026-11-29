@@ -4,17 +4,22 @@
 bounty_scout.py — GitHub 开源赏金任务打分器
 
 思路：不是「找到 bounty」，而是「算出哪个 bounty 值得花两小时」。
-五维打分（赏金/竞争/新鲜/仓库/可做性）+ 三级判定（真实/存疑/农场）。
-判定的意义大于分数：农场任务就算写着 $500 也不会付。
+六维打分（赏金/竞争/新鲜/仓库/可做性/付款历史）+ 三级判定（真实/存疑/农场）。
+判定的意义大于分数：农场任务就算写着 $500 也不会付；
+付过钱的项目里写着 $10 的，才是能拿到的 $10。
 
 用法:
     python bounty_scout.py                 # 默认跑，输出 Top 15
     python bounty_scout.py --top 25        # 看前 25
     python bounty_scout.py --csv out.csv   # 全量导出
     python bounty_scout.py --real-only     # 只看判定为真实的
+    python bounty_scout.py --no-history    # 跳过付款历史补查（省请求）
+
+环境变量:
+    GITHUB_TOKEN / GH_TOKEN   放一个 token，额度从 60/小时 变 5000/小时
+    HTTPS_PROXY               有代理就填，脚本会自动走
 
 依赖: 仅标准库。
-限额: GitHub 未认证 60 请求/小时，本脚本默认 ≤ 45 次。
 """
 
 import argparse
@@ -22,6 +27,7 @@ import csv
 import datetime as dt
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -30,13 +36,34 @@ import urllib.parse
 import urllib.request
 
 API = "https://api.github.com"
+
+# 有 token 就用 token：未认证 60 次/小时，认证后 5000 次/小时 —— 差 80 倍。
+# 只读公开数据时 token 不谈权限，纯粹是额度。
+# 支持 GITHUB_TOKEN / GH_TOKEN 两种写法（gh CLI 用的是后者）。
+_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+
 UA = {
-    "User-Agent": "bounty-scout/1.0 (+local)",
+    "User-Agent": "bounty-scout/1.1 (+local)",
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
 }
+if _TOKEN:
+    UA["Authorization"] = f"Bearer {_TOKEN}"
 
 _remaining = None
+
+
+def _proxy_opener():
+    """有系统代理就走代理。requests 会自动读环境变量，urllib 不会，得手动挂。"""
+    proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+             or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+    if proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
+OPENER = _proxy_opener()
 
 
 # ---------------------------------------------------------------- HTTP
@@ -51,7 +78,7 @@ def api_get(path, params=None, retries=2):
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, headers=UA)
-            with urllib.request.urlopen(req, timeout=25) as r:
+            with OPENER.open(req, timeout=25) as r:
                 raw = r.read().decode("utf-8", "replace")
                 _remaining = r.headers.get("X-RateLimit-Remaining")
                 return json.loads(raw)
@@ -177,6 +204,99 @@ def repo_info(full_name):
     return _repo_cache[full_name]
 
 
+# ---------------------------------------------------------------- 付钱历史
+#
+# 这是整套打分里最难伪造的一维。
+#
+# 「挂着 $500 赏金」谁都会写；「过去真的关掉过 40 个赏金 issue，其中 37 个是
+# completed、3 个是 not planned」伪造不了 —— 那需要真的干活、真的付钱。
+#
+# 判据用的是 issue 的 state_reason：
+#   completed   = 事情做完了（绝大多数情况下 = 付了钱）
+#   not_planned = 被拒了 / 不做了（不给钱，或者问题本身不成立）
+# 一个赏金链上 completed 占九成，和一条 completed 都没有，是两种生态。
+
+_RE_BOUNTY_LABEL = re.compile(r"bounty|reward|\bpaid\b|💎|💰", re.I)
+
+_pay_cache = {}
+
+
+def bounty_label_of(labels):
+    """从一个 issue 的标签里挑出 bounty 类标签名，没有就返回 None。
+
+    只有认得出来才去查历史 —— 宁可这维给中性分，也不拿无关标签凑数。
+    """
+    for name in labels or []:
+        if _RE_BOUNTY_LABEL.search(name or ""):
+            return name
+    return None
+
+
+def pay_score(open_n, completed_n, rejected_n):
+    """纯函数：把三个计数变成一个 0-20 的分数。不联网，便于测试。
+
+    - 完全没有历史记录（新仓库）-> 中性，不奖不罚
+    - 有历史、completed 占多数   -> 满分区间
+    - 有历史、一个都没 completed -> 接近零
+    """
+    total_closed = completed_n + rejected_n
+    if total_closed == 0:
+        if open_n == 0:
+            # 连 open 都没有：bounty 标签存在但从来没用过，没什么可说的
+            return 9.0, "无历史"
+        # 新开了 issue 但还没关过任何一个 -> 只能说是「未知」
+        return 9.0, "无成交记录"
+
+    rate = completed_n / total_closed
+
+    # 基准分跟着成交率走：0% -> 1.5 分，100% -> 20 分
+    base = 1.5 + 18.5 * rate
+
+    # 样本太少时朝中性收拢，避免「1 个关了就满分」的假信号
+    confidence = min(1.0, total_closed / 8.0)
+    score = 9.0 + (base - 9.0) * confidence
+
+    # 堆积：开着的一堆却几乎不关，说明在拿赏金当广告位
+    if open_n >= 10 and rate < 0.3:
+        score *= 0.6
+
+    return max(0.0, min(20.0, score)), f"{completed_n}/{total_closed} 已兑现"
+
+
+def pay_history(repo_name, label):
+    """查一个仓库的赏金兑现历史。两次小请求，带缓存。
+
+    返回 {"open": n, "completed": n, "rejected": n, "ok": bool}
+    ok=False 表示这次没查到（额度、网络、异常），打分时按「无数据」处理。
+    """
+    key = (repo_name, label)
+    if key in _pay_cache:
+        return _pay_cache[key]
+
+    empty = {"open": 0, "completed": 0, "rejected": 0, "ok": False}
+    if not label:
+        _pay_cache[key] = empty
+        return empty
+
+    def count(extra):
+        q = f'repo:{repo_name} label:"{label}" type:issue {extra}'.strip()
+        data = api_get("/search/issues", {"q": q, "per_page": 1})
+        return int(data.get("total_count", 0))
+
+    try:
+        opened = count("state:open")
+        completed = count("state:closed reason:completed")
+        rejected = count("state:closed reason:not planned")
+    except Exception as e:
+        print(f"  [付款历史] {repo_name}: {type(e).__name__}", file=sys.stderr)
+        _pay_cache[key] = empty
+        return empty
+
+    res = {"open": opened, "completed": completed, "rejected": rejected, "ok": True}
+    _pay_cache[key] = res
+    return res
+
+
 # ---------------------------------------------------------------- 特征
 
 AMOUNT_PATTERNS = [
@@ -186,19 +306,56 @@ AMOUNT_PATTERNS = [
     (re.compile(r"([\d,]+(?:\.\d+)?)\s?(?:ETH|eth)"), 3000.0),
 ]
 
+# 正文里的钱不一定是赏金。真实踩过的坑：
+#   "30d ADV `$45,448,665,121`" —— 这是市场深度
+#   "17 misrouted legs ($258,170 notional)" —— 这是错单金额
+# 两个都被当成了赏金，一条 $45 亿、一条 $25 万。
+# 所以正文里的金额必须挨着「这是报酬」的词才认。
+PAY_WORDS = re.compile(
+    r"bounty|reward|payout|prize|grant|compensat|stipend|we pay|paid|支付|赏金|报酬",
+    re.I,
+)
+PAY_WINDOW = 90          # 关键词要在金额前后这么多字符内
+MAX_SANE_BOUNTY = 50000  # 单条赏金的上限：没有真实项目挂得比这还高
 
-def extract_amount(title, body):
-    text = f"{title}\n{body or ''}"
-    best = 0.0
+
+def _amounts(text):
+    """按 pattern 抽出 (数值, 位置区间)，不判断上下文。"""
     for pat, mult in AMOUNT_PATTERNS:
         for m in pat.finditer(text):
             try:
                 v = float(m.group(1).replace(",", "")) * mult
             except Exception:
                 continue
-            if v > best:
-                best = v
+            yield v, m.start(), m.end()
+
+
+def _best_amount(text, require_pay_context):
+    best = 0.0
+    for v, s, e in _amounts(text):
+        if v > MAX_SANE_BOUNTY:
+            continue
+        if require_pay_context:
+            near = text[max(0, s - PAY_WINDOW): e + PAY_WINDOW]
+            if not PAY_WORDS.search(near):
+                continue
+        if v > best:
+            best = v
     return best
+
+
+def extract_amount(title, body):
+    """找出这条 issue 的赏金。
+
+    顺序很重要：
+      1. 先只看标题 —— 标题里的金额几乎总是赏金本身
+      2. 标题没有，才去正文找，且要求金额挨着「bounty/reward/we pay」
+      3. 都没有就是 0（宁可不写，也不要瞎猜一个 $450 亿）
+    """
+    amt = _best_amount(title or "", require_pay_context=False)
+    if amt > 0:
+        return amt
+    return _best_amount(body or "", require_pay_context=True)
 
 
 def days_old(iso):
@@ -216,7 +373,10 @@ RE_TESTISH = re.compile(
     r"(demo|sample|example|test|e2e|pipeline|sandbox|playground|template|fixture|mock)",
     re.I,
 )
-RE_BOT_LABEL = re.compile(r"(wildcard|automated|mirror|bot|synthetic|internship|intern)", re.I)
+# 从 issue 标签里挑出的 bounty 类标签才去查历史。
+# 注意 intern 不在里面：Algora 的 [Intern] 任务是真实赏金（只是面向新人），
+# 把它排除会把一整类能做的活筛掉。
+RE_BOT_LABEL = re.compile(r"(wildcard|automated|mirror|synthetic)", re.I)
 EXCLUDE_PHRASES = [
     "no real value", "test eth", "faucet", "not be reviewed", "not reviewed",
     "automated ci", "mirror notice", "synthetic data", "for testing purposes",
@@ -258,7 +418,14 @@ PAYABLE_HINT = {
 
 # ---------------------------------------------------------------- 打分
 
-def score_one(issue, repo, siblings):
+def score_one(issue, repo, siblings, payout=None):
+    """六维打分，满分 100。
+
+        赏金 0-25 / 竞争 0-20 / 新鲜 0-12 / 仓库健康 0-12 / 可做性 0-11 / 付款历史 0-20
+
+    payout 传 None 表示这次拿不到付款历史（离线、额度用尽），那一维给中性分，
+    不奖不罚 —— 宁可不知道，也不要拿「猜」当成「查过」。
+    """
     title = issue.get("title") or ""
     body = issue.get("body") or ""
     comments = issue.get("comments", 0)
@@ -269,66 +436,79 @@ def score_one(issue, repo, siblings):
 
     verdict, hits = classify(repo_name, body, labels, siblings, archived)
 
-    # 1) 赏金 0-30
+    # 1) 赏金 0-25
     amt = extract_amount(title, body)
     if amt <= 0:
         pay = 0.0
     else:
-        pay = 30.0 * min(1.0, math.log10(max(amt, 20) / 20.0) / 2.0 + 0.35)
-        pay = max(0.0, min(30.0, pay))
+        pay = 25.0 * min(1.0, math.log10(max(amt, 20) / 20.0) / 2.0 + 0.35)
+        pay = max(0.0, min(25.0, pay))
 
-    # 2) 竞争 0-25
+    # 2) 竞争 0-20
     if comments <= 0:
-        comp = 25.0
-    elif comments <= 2:
         comp = 20.0
+    elif comments <= 2:
+        comp = 16.0
     elif comments <= 5:
-        comp = 14.0
+        comp = 11.0
     elif comments <= 10:
-        comp = 7.0
+        comp = 6.0
     else:
         comp = 0.0
 
-    # 3) 新鲜度 0-15（3-14 天甜蜜区）
+    # 3) 新鲜度 0-12（3-14 天甜蜜区）
     if age < 1:
-        fresh = 6.0
+        fresh = 5.0
     elif age < 3:
-        fresh = 12.0
-    elif age <= 14:
-        fresh = 15.0
-    elif age <= 30:
         fresh = 10.0
+    elif age <= 14:
+        fresh = 12.0
+    elif age <= 30:
+        fresh = 8.0
     else:
-        fresh = 4.0
+        fresh = 3.0
 
-    # 4) 仓库健康 0-15
-    health = 0.0
-    if repo:
+    # 4) 仓库健康 0-12
+    # 查不到仓库信息（额度耗尽 / 网络失败）时给中性分，不要给 0 ——
+    # 「不知道」和「很差」是两件事，混在一起会让排在后面的好项目被误杀。
+    if not repo:
+        health = 4.5
+    else:
+        health = 0.0
         if days_old(repo.get("pushed_at")) <= 30:
-            health += 8
+            health += 6.5
         elif days_old(repo.get("pushed_at")) <= 90:
-            health += 4
-        stars = repo.get("stargazers_count", 0)
+            health += 3.2
+        stars = repo.get("stargazers_count", 0) or 0
         if 10 <= stars <= 500:
-            health += 7
+            health += 5.5
         elif stars < 10:
-            health += 4
+            health += 3.2
         elif stars <= 5000:
-            health += 5
+            health += 4.0
         else:
-            health += 2
+            health += 1.6
 
-    # 5) 可做性 0-15
+    # 5) 可做性 0-11
     feas = 0.0
     if re.search(r"`[^`\n]+\.(py|js|ts|go|rs|md|java|rb)`|(?:in|at)\s+`?[\w/.-]+\.\w{1,4}`?", body):
-        feas += 5
+        feas += 3.7
     if 0 < len(body) < 1500:
-        feas += 4
+        feas += 3.0
     if re.search(r"(steps to reproduce|reproduce|expected|actual|should)", body, re.I):
-        feas += 3
-    feas += LANG_BONUS.get((repo.get("language") or "").lower(), 0)
+        feas += 2.2
+    feas += LANG_BONUS.get((repo.get("language") or "").lower(), 0) * 0.7
+    feas = min(feas, 11.0)
 
-    total = pay + comp + fresh + health + feas
+    # 6) 付款历史 0-20 —— 这一维最难伪造
+    if payout is None:
+        payout_score, payout_note = 9.0, "未查"
+    else:
+        payout_score, payout_note = pay_score(
+            payout.get("open", 0), payout.get("completed", 0), payout.get("rejected", 0)
+        )
+
+    total = pay + comp + fresh + health + feas + payout_score
 
     # 判定封顶：这才是真正的过滤器
     if verdict == "FARM":
@@ -338,7 +518,7 @@ def score_one(issue, repo, siblings):
 
     return {
         "score": round(max(0.0, min(100.0, total)), 1),
-        "raw": round(pay + comp + fresh + health + feas, 1),
+        "raw": round(pay + comp + fresh + health + feas + payout_score, 1),
         "verdict": verdict,
         "hits": hits,
         "payable": PAYABLE_HINT[verdict],
@@ -347,11 +527,13 @@ def score_one(issue, repo, siblings):
         "freshness": round(fresh, 1),
         "health": round(health, 1),
         "feasibility": round(feas, 1),
+        "history": round(payout_score, 1),
+        "history_note": payout_note,
         "amount": amt,
         "age_days": round(age, 1),
         "comments": comments,
         "lang": repo.get("language") or "",
-        "stars": repo.get("stargazers_count", ""),
+        "stars": repo.get("stargazers_count", 0) or 0,
         "archived": archived,
     }
 
@@ -396,7 +578,9 @@ def render(rows, top):
             cap = f"  (原始 {m['raw']} 被判定封顶)"
         print(
             f"  {m['score']:>5}  {TAG[m['verdict']]} = 赏金{m['payout']:>4} + 竞争{m['competition']:>4}"
-            f" + 新鲜{m['freshness']:>4} + 健康{m['health']:>4} + 可做{m['feasibility']:>4}{cap}"
+            f" + 新鲜{m['freshness']:>4} + 健康{m['health']:>4} + 可做{m['feasibility']:>4}"
+            f" + 兑现{m.get('history', 0):>4}"
+            f"{'  (' + m.get('history_note', '') + ')' if m.get('history_note') else ''}{cap}"
         )
 
 
@@ -405,12 +589,14 @@ def write_csv(rows, path):
         w = csv.writer(f)
         w.writerow(["score", "verdict", "payable", "repo", "number", "title",
                     "amount_usd", "comments", "age_days", "language", "stars",
-                    "hits", "url"])
+                    "history", "history_note", "hits", "url"])
         for r in rows:
             m = r["meta"]
             w.writerow([m["score"], m["verdict"], m["payable"], r["repo"], r["number"],
                         r["title"], m["amount"], m["comments"], m["age_days"],
-                        m["lang"], m["stars"], "; ".join(m["hits"]), r["url"]])
+                        m["lang"], m["stars"],
+                        m.get("history", ""), m.get("history_note", ""),
+                        "; ".join(m["hits"]), r["url"]])
     print(f"\n[csv] {path}")
 
 
@@ -419,6 +605,10 @@ def load_csv(path):
     rows = []
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         for d in csv.DictReader(f):
+            try:
+                hist = float(d.get("history") or 0)
+            except ValueError:
+                hist = 0.0
             rows.append({
                 "title": d.get("title", ""),
                 "repo": d.get("repo", ""),
@@ -433,6 +623,8 @@ def load_csv(path):
                     "age_days": float(d.get("age_days") or 0),
                     "lang": d.get("language") or "",
                     "stars": int(float(d.get("stars") or 0)),
+                    "history": hist,
+                    "history_note": d.get("history_note") or "",
                     "hits": [h for h in (d.get("hits") or "").split("; ") if h],
                 },
             })
@@ -493,8 +685,15 @@ def write_report(rows, path):
             why.append("刚发出来不久")
         if m["stars"] >= 50:
             why.append(f"项目有 {m['stars']} 星，不是空壳")
+        # 这笔钱值不值得为它花两小时 —— 只看这一件事
         if m["amount"] >= 100:
             why.append(f"标价 ${m['amount']:.0f}，值得花时间")
+        elif m["amount"] > 0:
+            why.append(f"标价 ${m['amount']:.0f}")
+        if m.get("history", 9.0) >= 16.0:
+            why.append(f"这个项目真付过钱（{m.get('history_note', '')}）")
+        elif m.get("history", 9.0) <= 3.0:
+            why.append("⚠️ 这个项目关过不少赏金 issue，但一条都没兑现")
         A("**为什么排这么前：** " + ("；".join(why) if why else "综合分最高") + "\n")
 
     A(f"## 剩下的真实任务（{max(0, len(real) - 3)} 条）\n")
@@ -551,6 +750,16 @@ RE_TOKEN = re.compile(r"\[\s*BOUNTY\s*:\s*([\d,\.]+)\s*([A-Za-z]{2,6})\s*\]", re
 FIAT = {"USD", "USDC", "USDT", "DAI", "USDE", "EUR", "USDT0"}
 
 
+# 标题里带这种占位符 = 有人拿脚本批量套模板发的。
+# 例：「Answer the 2 linked question(s)」—— 真人不会把变量留在标题里。
+# 这种不需要攒够 3 条才判：出现一次就说明是模板。
+RE_PLACEHOLDER_TITLE = re.compile(r"\(s\)|\{[a-zA-Z_]+\}|\bN\(s\)\b", re.I)
+
+
+def _is_template(title):
+    return bool(RE_PLACEHOLDER_TITLE.search(title or ""))
+
+
 def _sig(t):
     """标题指纹：去掉数字/金额/标点，剩下的骨架。同骨架 = 同一条。"""
     return re.sub(r"[\d\$\.,]+", "", (t or "").lower()).strip()[:90]
@@ -564,7 +773,7 @@ def _downgrade(m, cap=30.0, payable="需核实"):
 
 
 def post_process(rows):
-    """两项只有全局视角才看得出的假：批量复制标题 + 代币当赏金。"""
+    """全局判定：批量复制标题 + 代币当赏金 + 模板标题。"""
     buckets = {}
     for r in rows:
         buckets.setdefault(_sig(r["title"]), []).append(r)
@@ -586,6 +795,14 @@ def post_process(rows):
                     r["meta"]["hits"].append(tag)
                 _downgrade(r["meta"], cap=25.0, payable="批量生成")
 
+    # 标题里留着变量（(s) / {name}）—— 脚本套模板发的，不需要凑够三条
+    for r in rows:
+        if _is_template(r["title"]):
+            tag = "标题是模板(带占位符)"
+            if tag not in r["meta"]["hits"]:
+                r["meta"]["hits"].append(tag)
+            _downgrade(r["meta"], cap=25.0, payable="批量生成")
+
     for r in rows:
         m = r["meta"]
         mt = RE_TOKEN.search(r["title"])
@@ -597,6 +814,75 @@ def post_process(rows):
                     m["hits"].append(tag)
                 m["amount"] = 0
                 _downgrade(m, cap=20.0, payable="代币/需核实")
+    return rows
+
+
+# ---------------------------------------------------------------- 付款历史补查
+#
+# 为什么要单独一步、而不是在 score_one 里顺手查：
+# 每查一个仓库要 3 次 search 请求（开着的 / 已完成的 / 被拒的），
+# 而 search 只给 30 次/分钟。直接对所有仓库查，一轮就是几百次请求，
+# 不但慢，还会把额度烧光。
+#
+# 所以顺序是：先按「不含付款历史」的分排一遍 → 只对最前面的候选查 →
+# 拿真数据重算 → 再排一遍。没查到的那些保留「未查」，不给假分数。
+
+MAX_ENRICH_ISSUES = 40   # 只补查最靠前的这么多条
+MAX_ENRICH_REPOS = 18    # 最多查这么多个仓库（18 × 3 = 54 次请求）
+
+
+def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
+                  limit_repos=MAX_ENRICH_REPOS, quiet=False):
+    """给排在前面的候选补上「付款历史」这一维，原地更新 meta。"""
+    if not issue_by_key:
+        return rows
+
+    pending = [r for r in rows if r["meta"]["verdict"] != "FARM"][:limit_issues]
+
+    # 按出现顺序收集仓库（去重、限量）
+    order, seen = [], set()
+    for r in pending:
+        if r["repo"] in seen:
+            continue
+        if len(order) >= limit_repos:
+            break
+        label = bounty_label_of(
+            [l.get("name", "") for l in (issue_by_key.get((r["repo"], r["number"])) or {}).get("labels", [])]
+        )
+        if label:
+            seen.add(r["repo"])
+            order.append((r["repo"], label))
+
+    if not order:
+        return rows
+
+    if not quiet:
+        print(f"  补查付款历史：{len(order)} 个仓库 × 3 次 = {len(order) * 3} 次请求",
+              file=sys.stderr)
+
+    lookup = {}
+    for repo_name, label in order:
+        hist = pay_history(repo_name, label)
+        if hist.get("ok"):
+            lookup[repo_name] = hist
+        if not quiet:
+            print(f"     {repo_name:<40} 关过 {hist['completed'] + hist['rejected']:>3}"
+                  f"  兑现 {hist['completed']:>3}", file=sys.stderr)
+        time.sleep(2.2)  # 30 次/分钟 → 保守一点
+
+    if not lookup:
+        return rows
+
+    # 用真数据重算这些仓库的分数
+    for r in rows:
+        hist = lookup.get(r["repo"])
+        if not hist:
+            continue
+        it = issue_by_key.get((r["repo"], r["number"]))
+        if not it:
+            continue
+        repo = _repo_cache.get(r["repo"], {})
+        r["meta"] = score_one(it, repo, 0, payout=hist)
     return rows
 
 
@@ -624,6 +910,8 @@ def main():
     ap.add_argument("--from-csv", default="", help="不重跑扫描，直接读已有 CSV")
     ap.add_argument("--recheck", action="store_true", help="配合 --from-csv：重新做全局判定并覆盖 CSV")
     ap.add_argument("--real-only", action="store_true")
+    ap.add_argument("--no-history", action="store_true",
+                    help="跳过付款历史补查（省请求，但会丢掉最硬的那一维）")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -669,7 +957,16 @@ def main():
             "meta": score_one(it, info, sib[repo_name]),
         })
 
+    # 第一轮排序：此时「付款历史」还是中性分，只用来决定先查谁
     rows.sort(key=lambda r: (-r["meta"]["score"], r["meta"]["age_days"]))
+
+    # 补查最靠前那批仓库的付款历史，然后重算分数
+    if not args.no_history:
+        issue_by_key = {(repo_of(i), i.get("number")): i for i in issues}
+        rows = enrich_payout(rows, issue_by_key, quiet=args.quiet)
+    elif not args.quiet:
+        print("  [跳过] --no-history：不查付款历史", file=sys.stderr)
+
     rows = post_process(rows)
     rows.sort(key=lambda r: (-r["meta"]["score"], r["meta"]["age_days"]))
     if args.real_only:

@@ -39,8 +39,17 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --recheck --repor
 ```
 
 未认证的 GitHub API 限额是 **搜索 10 次/分钟**、**core 60 次/小时**。
-脚本默认 4 个查询、每个 30 条，并在查询之间 sleep 7 秒。配 `GITHUB_TOKEN` 可以放宽，
-但脚本本身不读环境变量里的 token——这是有意的，避免把凭证带进日志。
+脚本默认 4 个查询、每个 30 条，并在查询之间 sleep 7 秒。
+
+**放一个 token 进去会快 80 倍**：
+
+```bash
+export GITHUB_TOKEN=ghp_xxx     # 或 GH_TOKEN，两个都认
+```
+
+带 token 后 core 变 5000 次/小时、搜索 30 次/分钟，付款历史那一维才查得动。
+token 只用于读公开数据，脚本不会把它写进任何输出文件或日志。
+系统代理会自动读 `HTTPS_PROXY` 环境变量。
 
 ## 一分钟看效果
 
@@ -53,14 +62,14 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 输出长这样：
 
 ```
-共 113 条  ·  真实 30 / 存疑 80 / 农场 3
+共 115 条  ·  真实 54 / 存疑 58 / 农场 3
 
 #   判  分      赏金        评论   天     语言         任务
 ------------------------------------------------------------------
-1   真  70.5   $50       0    0.4   TypeScrip  [Bug Bounty] Empty offline CSV cache raises unhandle
-      └ Ayush441-python/AUREN#389
-2   真  67.5   $11       0    0.6   TypeScrip  [Bug bounty] SDK (PJS, Dedot): dry run loses the fai
-      └ paraspell/xcm-tools#2713
+1   真  65.8   $10       0    0.4   Python     [bounty] derivative(x / scale) returns zero or rai
+      └ bad-antics/lateralus-lang#1256
+2   真  62.9   -         2    12.4  Go         [Bounty #50] eBPF sandbox runtime enforcement · viso
+      └ hanzoai/cloud#40
 ```
 
 那批数据里，面值加起来三千多美元，但按判定过一遍只剩三成是真的。
@@ -70,14 +79,32 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 
 | 维度 | 上限 | 怎么算 |
 |---|---|---|
-| 赏金 | 30 | 对数映射，$20 起步，$2000 满分。没有金额给 0（不是给满分——没写金额通常意味着没定） |
-| 竞争 | 25 | 评论数越少越高。0 条评论 = 25，10 条以上 = 0 |
-| 新鲜度 | 15 | **3–14 天是甜蜜区**。太新还没人验证过，太旧基本已被放弃 |
-| 仓库健康 | 15 | star 数 + 是否归档 + 是否有主页 |
-| 可做性 | 15 | 语言偏好（Python/JS/TS +3，Go/Rust +1）、标题里有没有「research/design/discussion」这类非编码信号 |
+| 赏金 | 25 | 对数映射，$20 起步，$2000 满分。没有金额给 0（不是给满分——没写金额通常意味着没定） |
+| 竞争 | 20 | 评论数越少越高。0 条评论 = 20，10 条以上 = 0 |
+| 新鲜度 | 12 | **3–14 天是甜蜜区**。太新还没人验证过，太旧基本已被放弃 |
+| 仓库健康 | 12 | 最近有没有提交 + star 区间。查不到仓库信息时给中性分，不给 0 |
+| 可做性 | 11 | 正文里有没有具体文件路径、有没有复现步骤、语言偏好 |
+| **付款历史** | **20** | **这个项目过去关掉的赏金 issue 里，有多少是真做完的** |
 
 新鲜度那条反直觉：刚发出来的赏金看着最诱人，但通常还没人确认问题是真的。
 挂了一两周还在、且正文清楚的任务，才是别人的 PR 都被拒过之后剩下的。
+
+### 为什么「付款历史」值 20 分
+
+前五维都是从这条 issue 自己身上读出来的，而**挂着 $500 这件事谁都会写**。
+付款历史不一样：它去查这个仓库关掉过多少个赏金 issue、其中多少标着
+`completed`（做完了 = 付了钱）、多少是 `not planned`（不做了）。
+
+这个数字伪造不了——要伪造得先真干几十次活。所以它是整张表里最硬的一维。
+
+规则：
+
+- 没有历史记录 → 给 9 分中性分，不奖不罚（新仓库不该被歧视）
+- 成交率越高分越高；但样本少于 8 条时朝中性收拢，避免「关过 1 条就满分」
+- 开着十几条却几乎不关 → 打六折，那是拿赏金当广告位
+
+这一维需要额外请求（每仓库 3 次），所以只查排在最前面的候选，不是全查。
+`--no-history` 可以跳过它，省请求但会丢掉最硬的那一维。
 
 ## 判定的三级
 
@@ -116,7 +143,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 python -m unittest discover -s tests -v
 ```
 
-25 个用例，全部离线，不依赖网络。
+47 个用例，全部离线，不依赖网络。
 
 ## License
 
