@@ -261,8 +261,28 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
   一开始拿了满分 10 分的「有活」。那是积压，不是工作量。现在 ≥20 条 open 且 0 兑现直接给 0；
   开着的远多于关掉的（不足 20%）再打三折。
 
+- **没人评论，有两种**。一种是没人抢，一种是没人有兴趣。一个从没付过钱的仓库，
+  0 评论不是清静，是坟场——给它 15 分等于推荐一间空房子。实测
+  `relayhop/sn-monetization-runtime`（从没付过、0 评论、5 条开着）靠这一项拿了 22 分，
+  压在真付过钱的仓库上面。现在「确认成交数为 0 且样本没被截断」时，这一项直接归零；
+  采样撞到上限的不罚（那说明我们没看全）。
+
 判定会**传染**：一个仓库里抽到的样本有 FARM，整仓封顶 8 分；两条以上 SUSPECT 封顶 18。
 单看某一条可能只是运气差，但一个仓库里反复出现同一类问题，是仓库的问题。
+
+### 离线也能出仓库表
+
+`--board` 和 `--from-csv` 可以一起用，不发任何请求：
+
+```bash
+python bounty_scout.py --from-csv examples/bounties-sample.csv --board
+```
+
+在线时付款历史是现查的（每个仓库一次 GraphQL）；离线时从 CSV 已有的
+`history_note` / `activity_note` 两列反推——那两列本来就是写给人看的
+「94/100 维护者确认」「最后一次 5 天前」，正则读回来即可。认不出的（「未查」）
+照旧排到最后。唯一拿不到的是「当前 open 多少条」，用本次样本数当下界代替，
+表头上会印一行说明。
 
 ## 合并率：伪造不了的那一维
 
@@ -322,7 +342,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 python -m unittest discover -s tests -v
 ```
 
-87 个用例，全部离线，不依赖网络。
+104 个用例，全部离线，不依赖网络。
 
 ## License
 

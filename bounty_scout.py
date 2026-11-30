@@ -1459,7 +1459,55 @@ def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
 # 但真正要回答的问题不是「今天挑哪条」，是「这半年往哪个项目里投」。
 # 那个问题的答案不在一批 issue 里，在一个仓库上：它还在付钱吗、付得多不多、
 # 抢的人多不多。所以单独做一个仓库排名。
-def repo_board(rows, issue_by_key, limit=25, quiet=False):
+_RE_MAINT = re.compile(r"(\d+)\s*/\s*(\d+)\s*维护者确认")
+_RE_SELF = re.compile(r"(\d+)\s*条(?:全)?自关")
+_RE_LAST = re.compile(r"最后一次\s*(\d+)\s*天前")
+
+
+def pay_from_note(history_note, activity_note):
+    """离线下从 CSV 的两列文本复原一份 pay_history 形状的数据。
+
+    在线时 pay_history() 要发 GraphQL；离线看 CSV 时不能发请求，
+    但 write_csv 已经把结论写成了人话（'94/100 维护者确认'、'1 条自关'、
+    '最后一次 5 天前'），足够反推。认不出的返回 None（等于「未查」），
+    宁可让这个仓库排到最后，也不要凭猜测给它分数。
+    """
+    hn = (history_note or "").strip()
+    an = (activity_note or "").strip()
+    if not hn or hn == "未查":
+        return None
+
+    maint = 0
+    self_closed = 0
+    capped = False
+    m = _RE_MAINT.search(hn)
+    if m:
+        maint = int(m.group(1))
+        capped = int(m.group(2)) >= 100   # 分母到 100 = 当时采样被截断
+    else:
+        m = _RE_SELF.search(hn)
+        if m:
+            self_closed = int(m.group(1))
+        # '无成交记录' / '无历史' 落到这里，maint 保持 0
+
+    last_paid = None
+    m = _RE_LAST.search(an)
+    if m:
+        last_paid = float(m.group(1))
+    # '从没付过' / '未查' 都留 None
+
+    return {
+        "open": 0,                 # 离线拿不到真实在办数，由调用方用样本数代替
+        "maint_completed": maint,
+        "maint_rejected": 0,
+        "self_closed": self_closed,
+        "ok": True,
+        "capped": capped,
+        "last_paid_days": last_paid,
+    }
+
+
+def repo_board(rows, issue_by_key, limit=25, quiet=False, offline=False):
     """按仓库聚合，回答「往哪里投」。返回排好序的列表。"""
     from collections import defaultdict
 
@@ -1479,14 +1527,22 @@ def repo_board(rows, issue_by_key, limit=25, quiet=False):
     for repo_name, a in agg.items():
         it = next((issue_by_key.get((repo_name, r["number"]))
                    for r in rows if r["repo"] == repo_name), None)
-        labels = [l.get("name", "") for l in (it or {}).get("labels", [])]
-        title = (it or {}).get("title", "")
-        label = bounty_label_of(labels, title)
-        hist = pay_history(repo_name, label) if label else None
+        if offline:
+            # 离线：不能发请求，从 CSV 里已有的那两列文字复原。
+            first = next((r for r in rows if r["repo"] == repo_name), None)
+            fm = (first or {}).get("meta", {})
+            hist = pay_from_note(fm.get("history_note"), fm.get("activity_note"))
+            # 在办条数拿不到真的，用这次样本数当**下界**（这些确实开着）。
+            opened = a["issues"]
+        else:
+            labels = [l.get("name", "") for l in (it or {}).get("labels", [])]
+            title = (it or {}).get("title", "")
+            label = bounty_label_of(labels, title)
+            hist = pay_history(repo_name, label) if label else None
+            opened = (hist or {}).get("open", 0)
 
         maint = (hist or {}).get("maint_completed", 0)
         last_paid = (hist or {}).get("last_paid_days")
-        opened = (hist or {}).get("open", 0)
         capped = (hist or {}).get("capped", False)
 
         # 竞争：这里每条 issue 平均多少评论。仓库级比单条稳 ——
@@ -1534,6 +1590,14 @@ def repo_board(rows, issue_by_key, limit=25, quiet=False):
         else:
             crowd = 0.0
 
+        # 但「没人评论」有两种：没人抢，和没人有兴趣。
+        # 一个从没付过钱的仓库，0 评论不是清静，是坟场 —— 给它 15 分等于
+        # 推荐一个空房子。实测过：relayhop/sn-monetization-runtime 从没付过、
+        # 0 评论、5 条开着，靠这一项拿了 22 分，排在真付过钱的仓库上面。
+        # 只有当「确认成交数为 0 且样本没被截断」时才扣；截断了说明我们没看全，不罚。
+        if maint == 0 and not capped:
+            crowd = 0.0
+
         # 当前有多少活可干。
         # 这里踩过一个坑：一开始直接按「开着多少条」给分，于是
         # freedom-winds/BountyScout（1185 条 open、0 条兑现）拿了满分 10。
@@ -1579,6 +1643,7 @@ def repo_board(rows, issue_by_key, limit=25, quiet=False):
             "avg_comments": round(avg_comments, 1),
             "verdicts": a["verdicts"],
             "capped": capped,
+            "offline": offline,
             "sample_title": a["titles"][0] if a["titles"] else "",
         })
 
@@ -1593,6 +1658,9 @@ def render_board(board):
     if not board:
         print("没有可排的仓库。")
         return
+    if board[0].get("offline"):
+        print("\n[离线] 分数从 CSV 的两列文字复原；「开」是本次样本里这一仓库的任务条数，"
+              "真实在办数只会更多。")
     print(f"\n{'仓库':<44} {'分':<6} {'成交':<5} {'开':<4} {'均评':<5} {'最后成交':<12}")
     print("-" * 96)
     for b in board:
@@ -1637,12 +1705,17 @@ def main():
     if args.from_csv:
         rows = load_csv(args.from_csv)
         rows = post_process(rows)
+        rows.sort(key=sort_key)
+        if args.real_only:
+            rows = [r for r in rows if r["meta"]["verdict"] != "FARM"]
         if args.recheck:
             write_csv(rows, args.from_csv)
+        render(rows, args.top)
+        if args.board:
+            # 离线：issue_by_key 传空，仓库维数据从 CSV 那两列文字复原
+            render_board(repo_board(rows, {}, offline=True))
         if args.report:
             write_report(rows, args.report)
-        if not args.report:
-            render(rows, args.top)
         return 0
 
 
