@@ -23,6 +23,7 @@
   - **同仓库批量生成**——一个仓库用同一模板挂三条以上
   - **代币当赏金**——`[BOUNTY: 2,500 EQX]` 不是钱，`[BOUNTY: 300 USDC]` 才是
 - 输出：终端表格 / CSV / JSON / **中文 Markdown 报告**（给不看代码的人）
+- **`pr_check.py`**：动手之前先查一个 issue 值不值得写 PR（见下面单独一节）
 
 ## 跑起来
 
@@ -38,6 +39,9 @@ python bounty_scout.py --top 25 --real-only
 # 不联网，用已有 CSV 重新打分（改了规则之后重算用这个）
 # examples/bounties-sample.csv 是仓库自带的一份真实扫描结果
 python bounty_scout.py --from-csv examples/bounties-sample.csv --recheck --report 报告.md
+
+# 看到一条 issue，先问一句这个能不能投
+python pr_check.py paraspell/xcm-tools 2733
 ```
 
 未认证的 GitHub API 限额是 **搜索 10 次/分钟**、**core 60 次/小时**。
@@ -51,7 +55,11 @@ export GITHUB_TOKEN=ghp_xxx     # 或 GH_TOKEN，两个都认
 
 带 token 后 core 变 5000 次/小时、搜索 30 次/分钟，付款历史那一维才查得动。
 token 只用于读公开数据，脚本不会把它写进任何输出文件或日志。
-系统代理会自动读 `HTTPS_PROXY` 环境变量。
+系统代理：先读 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，没有就读 **Windows 注册表里的系统代理**
+（`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`）。
+只读环境变量是不够的——Windows 上浏览器能通的代理，`urllib` 默认走直连。
+实测同一台机器：直连 github.com 十次成一次，走系统代理八次全成。看起来像网络抖，
+实际是少读了一个注册表键。
 
 ## 一分钟看效果
 
@@ -316,6 +324,57 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --board
 一个边界：**总 PR 少于 200 个的不判死**（`MERGE_SAMPLE`）。新仓库还没开始合是正常的，
 样本太薄不足以说明问题。
 
+## 动手之前先查一次：`pr_check.py`
+
+上面那套是「哪些赏金值得看」。等你选中一条、准备写代码时，还有一个问题经常被忽略：
+**这件事是不是已经有人在做了。** 一天里踩了三次：
+
+| 想做的事 | 实际情况 |
+|---|---|
+| `cyclonedx-python-lib` #1074 拼写错误的枚举名 | 11 天前 `#1082` 已有人在改 |
+| `plotly/dash` #4217 Windows 路径分隔符 | 当天被 `#4218` 抢先 |
+| `microsoft/PyRIT` #4696 netstat 解码崩 | 当天被 `#4697` 抢先 |
+
+三次里有两次，issue 上**既没有 assignee、也没有 linked PR**，看着就是没人管。
+实际是有人已经开了 PR，只是 GitHub 不会把这件事记在 issue 的时间线上。
+
+```bash
+python pr_check.py OWNER/REPO ISSUE_NUMBER     # 加 --json 给机器读
+```
+
+判定四档，`可投` 返回 0，其余返回 1（方便写进脚本）：
+
+| 判定 | 意思 |
+|---|---|
+| `已提交` | 你自己已经为它开过 PR —— 去跟进，别重写 |
+| `别投` | 已有别人的 PR 在做，或者这仓库根本不合外人的代码 |
+| `三思` | 有线索但不致命：被指派了、有标题相近的 PR、维护者批量关过 PR |
+| `可投` | 没查到撞车，也没查到「不合外人」或「批量即拒」的痕迹 |
+
+它看三件事：
+
+1. **撞车**。比对所有 open PR 的标题和正文，找 `#123` / `/issues/123` 这种显式引用，
+   以及标题里的共同实词。命中就报出 PR 号和作者。
+2. **这个仓库合不合外人**。翻最多 300 条已关 PR，看**最近一条来自新人的合并**有多久。
+   超过 120 天，或者一条都没有，标「三思」。
+3. **维护者吃不吃批量提交**。同一个人在 24 小时里开 5 条以上、且全被关掉，
+   把这批记录报出来。
+
+### 两个反直觉的地方
+
+**`author_association: NONE` 不等于「陌生人」。** 一开始拿这个字段算「外人合并率」，
+`plotly/dash` 得出 45/45 的漂亮数字——因为 `T4rk1n` 是核心开发者但账号标 NONE。
+真正能用的只有 `FIRST_TIME_CONTRIBUTOR` 和 `FIRST_TIMER` 这两个具体值。
+
+**两词命中不是判决。** 最早版本只要标题有两个实词重合就判「别投」。
+`paraspell/xcm-tools#2733` 因此被判死，理由是和 PR `#2180` 共用 `swap`、`exchange`——
+但那两条一个改文档里的 DEX 名字、一个改 swap 的 origin fee，是同一个模块的两件不同的事。
+现在两词只提示「先点开确认」，三个词才算撞车；显式引用 `#2733` 才算铁证。
+
+仓库合不合外人这一维，`stratum-org/stratum-open` 是最好的例子：
+已合 PR 里 **MEMBER 122 条、CONTRIBUTOR 2 条、外部人 1 条**。
+不是不欢迎，是基本只合自己人的。
+
 ## 已知局限
 
 
@@ -342,7 +401,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --board
 python -m unittest discover -s tests -v
 ```
 
-104 个用例，全部离线，不依赖网络。
+139 个用例（`bounty_scout` 105 + `pr_check` 与代理读取 35），全部离线，不依赖网络。
 
 ## License
 
