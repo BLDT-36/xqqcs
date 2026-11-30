@@ -55,7 +55,7 @@ token 只用于读公开数据，脚本不会把它写进任何输出文件或�
 
 ## 一分钟看效果
 
-不用联网，仓库里带了一份真实扫描结果（115 条，2026-11-29 抓的）：
+不用联网，仓库里带了一份真实扫描结果（112 条，2026-11-30 抓的）：
 
 ```bash
 python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
@@ -64,17 +64,19 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 输出长这样：
 
 ```
-共 115 条  ·  真实 54 / 存疑 58 / 农场 3
+共 112 条  ·  真实 28 / 存疑 82 / 农场 2
 
 #   判  分      赏金        评论   天     语言         任务
 ------------------------------------------------------------------
-1   真  65.8   $10       0    0.4   Python     [bounty] derivative(x / scale) returns zero or rai
-      └ bad-antics/lateralus-lang#1256
-2   真  62.9   -         2    12.4  Go         [Bounty #50] eBPF sandbox runtime enforcement · viso
-      └ hanzoai/cloud#40
+1   真  63.9   -         0    0.1   TypeScrip  [Bug bounty] SDK Core: getExchangeFeeAtPostTradePric
+      └ paraspell/xcm-tools#2739
+2   真  63.9   -         0    0.1   TypeScrip  [Bug bounty] Swap execute-path: calculateMinAmountOu
+      └ paraspell/xcm-tools#2738
 ```
 
-那批数据里，标了金额的 22 条面值加起来三千多美元，按判定过一遍只剩一半是真的。
+`paraspell` 排在最前不是因为赏金写得高（它标题里根本不写金额），是因为它过去关掉的
+100 条赏金 issue 里有 94 条是维护者亲手确认的，PR 合并率 76.5%。这类项目和
+「挂 449 条赏金、281 个 PR 只合 1 个」的农场，中间没有模糊地带。
 `--report 报告.md` 会把这份结果写成人话报告，包含「给不懂代码的人的五条自检清单」。
 
 ## 打分逻辑
