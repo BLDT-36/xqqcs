@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -40,7 +41,31 @@ API = "https://api.github.com"
 # 有 token 就用 token：未认证 60 次/小时，认证后 5000 次/小时 —— 差 80 倍。
 # 只读公开数据时 token 不谈权限，纯粹是额度。
 # 支持 GITHUB_TOKEN / GH_TOKEN 两种写法（gh CLI 用的是后者）。
-_TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+def _gh_token():
+    """从已登录的 gh CLI 借 token。
+
+    本机常见情况：token 存在系统钥匙串里，环境变量是空的。只认环境变量的话，
+    付款历史和合并率这两个最值钱的维度会静默失效 —— 输出里只留一行提示，
+    分数照常给中性分，看起来一切正常。这个坑踩过一次，所以才在这里兜底。
+    """
+    try:
+        out = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True, text=True, timeout=6,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        tok = (out.stdout or "").strip()
+        return tok if out.returncode == 0 and len(tok) >= 20 else ""
+    except Exception:
+        return ""
+
+
+_TOKEN = (
+    os.environ.get("GITHUB_TOKEN")
+    or os.environ.get("GH_TOKEN")
+    or _gh_token()
+    or ""
+)
 
 UA = {
     "User-Agent": "bounty-scout/1.1 (+local)",
@@ -187,6 +212,7 @@ _search_left = None
 def gather(per_query=30):
     global _search_left
     seen = {}
+    dropped = 0
     for i, (q, tag) in enumerate(SEARCH_QUERIES):
         if _search_left is not None and _search_left <= 0:
             print("  [预算] 搜索额度用尽（10/分钟），跳过剩余", file=sys.stderr)
@@ -209,6 +235,9 @@ def gather(per_query=30):
         for it in data.get("items", []):
             if it.get("pull_request"):
                 continue
+            if not looks_like_bounty(it):
+                dropped += 1
+                continue
             iid = it["id"]
             if iid in seen:
                 seen[iid]["_sources"].append(tag)
@@ -219,6 +248,8 @@ def gather(per_query=30):
         print(f"  [搜索] {tag:<14} +{n:<3} (search 剩 {_search_left})", file=sys.stderr)
         if i < len(SEARCH_QUERIES) - 1:
             time.sleep(7)  # 10 次/分钟 → 每 6 秒一次才安全
+    if dropped:
+        print(f"  [剔除] {dropped} 条只是提到 bounty，不是赏金任务", file=sys.stderr)
     return list(seen.values())
 
 
@@ -292,6 +323,27 @@ def bounty_label_of(labels, title=""):
     if _RE_TITLE_BOUNTY.search(title or ""):
         return TITLE_BOUNTY
     return None
+
+
+def looks_like_bounty(issue):
+    """这条 issue 到底是不是「发钱的活」。
+
+    搜索 `bounty in:title` 会把所有标题里出现 bounty 的东西都带回来，
+    包括：Minecraft 游戏里的「赏金甲」装备（Bounty armor）、
+    招人页（只招人不发钱）、以及纯玩法讨论。
+
+    判据只有两条，命中一条就算：
+      1. 有 bounty 类标签（bounty / 💎 Bounty / Bug bounty 💰 ...）
+      2. 标题或正文里真的写了金额（$50 / 200 USDC ...）
+
+    实测 AlfGoto/Rune#405-408：标题 "Bounty armor: Legendary pieces"、
+    标签只有 wayfinder:task + afk、正文零金额 —— 四条全被旧版搜回来，
+    还排进了第 10-13 名。它不是赏金任务，它是游戏里的一件装备。
+    """
+    labels = [l.get("name", "") for l in issue.get("labels", [])]
+    if bounty_label_of(labels, issue.get("title") or ""):
+        return True
+    return extract_amount(issue.get("title") or "", issue.get("body") or "") > 0
 
 
 def pay_score(open_n, maintainer_completed, maintainer_rejected, self_closed):

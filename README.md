@@ -199,6 +199,20 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 
 再加上全局检测的三条。加到 `EXCLUDE_PHRASES` 和 `RE_*` 里就能扩。
 
+### 先过一道门槛：它到底是不是「发钱的活」
+
+`bounty in:title` 搜回来的是「标题里出现 bounty 的 issue」，不是「发钱的活」。
+这中间差着一整类噪声。所以打分之前先过 `looks_like_bounty()`，只留：
+
+- 挂着 bounty 类标签的（`bounty` / `💎 Bounty` / `Bug bounty 💰` / `[Bug Bounty]` 标题 …），**或**
+- 标题/正文里真的写了金额的（`$150` / `200 USDC` …）
+
+实测 `AlfGoto/Rune#405-408`：标题 `Bounty armor: Legendary / Epic / Rare / Uncommon pieces`，
+标签只有 `wayfinder:task` + `afk`，正文零金额 —— 它是 Minecraft 游戏里的一套**赏金甲装备**，
+却因为标题里有 "Bounty" 被搜回来，还排进了第 10-13 名。
+
+加上门槛后，同一次扫描从 111 条降到 101 条，前 15 名全是真有凭据的活。
+
 ## 两个问题，两栏答案
 
 `--board` 会把同一批数据按**仓库**聚合再排一遍。因为「今天做哪条」和「往哪个项目长期投」是两个不同的问题：
@@ -269,7 +283,9 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 - **覆盖面靠查询词**。脚本用 4 个查询（不同标签 + `bounty in:title`），漏掉用冷门标签的项目很正常。
 - **判定是启发式的**。会误伤——一个叫 `test-utils` 的正经仓库会被判可疑。判定是「值得优先看」的意思，不是判决书。
 - **不验证赏金是否真在托管**。Algora / Opire 会在 issue 上挂官方金额，这脚本只看正文和标签，容易被「正文里写 $500」骗到。要确认得点进链接看平台标记。
-- **不追踪合并记录**。所以它看不出「这个仓库合过多少 PR」——那个信号比任何启发式都准，但需要额外请求（`/search/issues?q=repo:x+y+is:merged`）。
+- **没写金额的任务拿不到赏金分**。有的项目把价目写在贡献指南里（如 paraspell 固定 $5-250），issue 上不写钱。
+  这时 `extract_amount` 返回 0，那一维就是 0 分——它只知道「这一条没写钱」，不知道「这个项目按档位付钱」。
+  所以看分数时，配合 `--board` 那一栏一起判断。
 - **付款历史只看 bounty issue，不看别的通道**。有的项目赏金在 Discord、Algora 或自家看板上发放，issue 里什么都没有——那种项目会被这一维判死。
 
 ## 为什么放出来
@@ -286,7 +302,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 python -m unittest discover -s tests -v
 ```
 
-81 个用例，全部离线，不依赖网络。
+87 个用例，全部离线，不依赖网络。
 
 ## License
 

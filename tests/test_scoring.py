@@ -307,6 +307,50 @@ class TestTitleBounty(unittest.TestCase):
         self.assertIsNone(bs.bounty_label_of([], "rename $x[bounty] variable"))
 
 
+class TestLooksLikeBounty(unittest.TestCase):
+    """搜索 `bounty in:title` 带回来的是「标题里出现 bounty 的 issue」，
+    不是「发钱的活」。这中间差着一整类噪声，必须过一道门槛再打分。
+
+    实测 AlfGoto/Rune#405-408：Minecraft 游戏里的「赏金甲」装备
+    （Bounty armor: Legendary / Epic / Rare / Uncommon pieces），
+    标签只有 wayfinder:task + afk，正文零金额。旧版把它们当赏金任务，
+    还排进了第 10-13 名 —— 那四行对一个正在找活的人来说是纯噪音。
+    """
+
+    def test_armour_flavoured_title_is_not_a_bounty(self):
+        issue = {
+            "title": "Bounty armor: Legendary pieces and Blueprints",
+            "body": "## Task\n\nLegendary pieces, each from a Blueprint.\n"
+                    "### Decided\n- Crown of Plenty, Mantle of the Harvest",
+            "labels": [{"name": "wayfinder:task"}, {"name": "afk"}],
+        }
+        self.assertFalse(bs.looks_like_bounty(issue))
+
+    def test_bounty_label_is_enough(self):
+        issue = {"title": "[Intern] build a thing", "body": "no numbers here",
+                 "labels": [{"name": "bounty"}]}
+        self.assertTrue(bs.looks_like_bounty(issue))
+
+    def test_emoji_label_is_enough(self):
+        issue = {"title": "parse_duration drops the days unit", "body": "",
+                 "labels": [{"name": "\U0001F48E Bounty"}, {"name": "$50"}]}
+        self.assertTrue(bs.looks_like_bounty(issue))
+
+    def test_amount_in_title_is_enough(self):
+        issue = {"title": "Fix the parser, $150", "body": "", "labels": []}
+        self.assertTrue(bs.looks_like_bounty(issue))
+
+    def test_amount_in_body_is_enough(self):
+        issue = {"title": "Reward for a fix", "body": "We pay 200 USDC on merge.",
+                 "labels": []}
+        self.assertTrue(bs.looks_like_bounty(issue))
+
+    def test_plain_issue_without_marker_is_dropped(self):
+        issue = {"title": "Parser crashes on empty input",
+                 "body": "Steps to reproduce: ...", "labels": [{"name": "bug"}]}
+        self.assertFalse(bs.looks_like_bounty(issue))
+
+
 class TestScoreOne(unittest.TestCase):
     def _issue(self, title="Fix the parser, $100", body="See `src/parse.py` line 12.",
                comments=1, days=5, labels=None):
