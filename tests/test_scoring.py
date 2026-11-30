@@ -425,12 +425,16 @@ class TestScoreOne(unittest.TestCase):
             comments=1, days=2, labels=["bounty", "intern"])
         m = bs.score_one(intern, self._repo(), 1, payout=None)
         self.assertEqual(m["amount"], 0.0)
-        self.assertEqual(m["tier"], 1)
+        # 同一条流水线下比：都传 payout=None，只差标题里有没有金额
+        priced = bs.score_one(self._issue(), self._repo(), 1, payout=None)
+        self.assertLess(priced["tier"], m["tier"])
 
     def test_priced_issue_gets_top_tier(self):
         m = bs.score_one(self._issue(), self._repo(), 1)
         self.assertEqual(m["amount"], 100.0)
-        self.assertEqual(m["tier"], 0)
+        unpriced = bs.score_one(self._issue(title="[bounty] no number here"),
+                                self._repo(), 1)
+        self.assertLess(m["tier"], unpriced["tier"])
 
     def test_sort_puts_priced_first_even_with_lower_score(self):
         priced = {"meta": {"tier": 0, "score": 20.0, "age_days": 40, "verdict": "REAL"}}
@@ -524,8 +528,15 @@ class TestScoreOne(unittest.TestCase):
                               payout={"open": 0, "maint_completed": 0,
                                       "maint_rejected": 0, "self_closed": 0,
                                       "ok": False, "last_paid_days": None})
-        self.assertEqual(base["tier"], failed["tier"])
+        # 分数一分不能动：不知道不等于很差。
         self.assertEqual(base["score"], failed["score"])
+        # 但「未查」和「查过很好」不该同档 —— 详见 score_one 里的 unmeasured。
+        measured = bs.score_one(
+            self._issue(), self._repo(), 1,
+            payout={"open": 3, "maint_completed": 9, "maint_rejected": 0,
+                    "self_closed": 1, "ok": True, "last_paid_days": 2.0},
+            merge={"total": 500, "merged": 400, "rate": 0.8, "ok": True})
+        self.assertLess(measured["tier"], base["tier"])
 
     def test_dry_project_reduces_health(self):
         # 健康维本来给满（刚推过代码、star 数漂亮），但赏金停了就要打折
@@ -654,6 +665,33 @@ class TestMergeHealth(unittest.TestCase):
         self.assertFalse(m["merge_dead"])
         self.assertEqual(m["merge_note"], "未查")
 
+    def test_merge_dead_flips_the_verdict_not_just_the_score(self):
+        # 以前它只压分不改判定：一个 0/202 合并的仓库照样顶着「真实」排在前面。
+        # 判定是给人看的第一眼，分数是第二眼 —— 第一眼错了后面再准也没用。
+        it = self._issue("[bounty] write the tutorial")
+        dead = bs.score_one(it, self._repo(), 0, payout=None,
+                            merge={"total": 202, "merged": 0, "rate": 0.0, "ok": True})
+        self.assertEqual(dead["verdict"], "SUSPECT")
+        self.assertTrue(dead["merge_dead"])
+        self.assertTrue(any("几乎不合并" in h for h in dead["hits"]))
+
+    def test_a_stale_repo_cannot_be_called_real(self):
+        # 实测 WillSmithTE/qdrant-qdrant 172 天没动、tine1117/oss-hunter-livefire 164 天，
+        # 两条都挂着 bounty 标签、都排进「真实」前十。
+        import datetime as dt
+        old = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+               - dt.timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        repo = dict(self._repo(), pushed_at=old)
+        it = self._issue("[bounty] fix the parser")
+        m = bs.score_one(it, repo, 0, payout=None, merge=None)
+        self.assertEqual(m["verdict"], "SUSPECT")
+        self.assertTrue(any("天没动" in h for h in m["hits"]))
+
+    def test_a_fresh_repo_stays_real(self):
+        it = self._issue("[bounty] fix the parser")
+        m = bs.score_one(it, self._repo(), 0, payout=None, merge=None)
+        self.assertEqual(m["verdict"], "REAL")
+
     def test_merge_dead_sinks_in_sort_order(self):
         it = self._issue("[Bug Bounty] x")
         dead = bs.score_one(it, self._repo(), 0, payout=None,
@@ -665,6 +703,38 @@ class TestMergeHealth(unittest.TestCase):
         a = {"title": "x", "repo": "dead/repo", "number": 1, "url": "", "meta": dead}
         b = {"title": "x", "repo": "live/repo", "number": 1, "url": "", "meta": live}
         self.assertEqual(sorted([a, b], key=bs.sort_key)[0]["repo"], "live/repo")
+
+
+class TestZeroReward(unittest.TestCase):
+    """写着 0 元的赏金不是赏金。"""
+
+    def _issue(self, title, body=""):
+        return {"title": title, "body": body, "labels": [], "comments": 0,
+                "created_at": "2026-11-29T00:00:00Z", "id": 1,
+                "html_url": "https://github.com/o/r/issues/1",
+                "repository_url": "https://api.github.com/repos/o/r"}
+
+    def test_a_zero_reward_is_not_a_bounty(self):
+        # EliCunninghamDev/haiku-core#1：`[BOUNTY] ... (Reward: $0.00 USDC)`，
+        # 标签里甚至直接写着 0-usdc，正文写着 Escrow: Not funded。
+        it = self._issue("[BOUNTY] Add printHaiku (Reward: $0.00 USDC)")
+        self.assertFalse(bs.looks_like_bounty(it))
+
+    def test_a_real_reward_still_passes(self):
+        it = self._issue("[BOUNTY] Add printHaiku (Reward: $500 USDC)")
+        self.assertTrue(bs.looks_like_bounty(it))
+
+    def test_a_small_non_zero_value_is_not_zero(self):
+        # 「payout 0.5 ETH」不能被当成 0 —— 那是一条真赏金
+        it = self._issue("[bounty] refund logic", "payout: 0.5 ETH to the author")
+        self.assertTrue(bs.looks_like_bounty(it))
+
+    def test_a_bounty_tool_repo_is_not_a_payer(self):
+        # ariahendrawan-sudo/project-a 每周自动发《Bounty Scout》，15 个 PR 合了 2 个
+        self.assertIsNotNone(bs.RE_TESTISH.search("bounty-scout"))
+        self.assertIsNotNone(bs.RE_TESTISH.search("bounty-bot"))
+        self.assertIsNotNone(bs.RE_TESTISH.search("bounty-watch"))
+        self.assertIsNone(bs.RE_TESTISH.search("paraspell"))
 
 
 if __name__ == "__main__":

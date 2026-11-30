@@ -90,9 +90,9 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 
 「合并率」不进分数，但它是必要条件：**PR 合并率低于 20% 的直接压到 15 分以下，并降到倒数第二档**。理由见下。
 
-### 排序不看分数，看四个前提
+### 排序不看分数，看六个前提
 
-分数只说明「这条本身好不好」。但有四件事是**前提**，不是加分项，所以它们单独占排序档次：
+分数只说明「这条本身好不好」。但有六件事是**前提**，不是加分项，所以它们单独占排序档次：
 
 | 前提 | 单独成立时 | 为什么 |
 |---|---|---|
@@ -101,6 +101,7 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 | 有过兑现记录 | 零兑现（关闭的全是提交者自己关的，≥3 条）的降到下一档 | $5000 也只是个愿望 |
 | **项目还在付钱** | 最后一笔维护者确认的成交在 **120 天前** 的降到下一档 | 曾经付过 ≠ 现在还在付 |
 | **项目还在合并代码** | PR 合并率低于 20% 的降到倒数第二档 | 不合并的仓库，PR 写得再好也进不去 |
+| **查过还是没查到** | 付款历史或合并率没拿到的降到下一档 | 不知道不该赢过查过且很好 |
 
 前三档是累加的，所以最差的是第三档（既没写钱、又从没兑现）。这些都只调顺序，**不削减分数**——表格里的数字仍然可读、可比。
 
@@ -191,13 +192,20 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 | `SUSPECT` | 命中 1 条 | 30 |
 | `FARM` | 命中 2 条以上 | 12 |
 
-可疑信号来自三个地方：
+可疑信号来自五个地方：
 
 1. **仓库名**：`demo` `sample` `test` `e2e` `pipeline` `sandbox` `playground` `mock` …
-2. **标签**：`wildcard` `automated` `mirror` `bot` `synthetic` `intern` …
+   还有**赏金工具仓**：`bounty-scout` `bounty-bot` `bounty-watch` `bounty-hunter` `bounty-radar`
+   —— 名字里带 bounty 的工具本身是「找赏金」的，不是发赏金的甲方。
+2. **标签**：`wildcard` `automated` `mirror` `synthetic` …
 3. **正文排除词**：`no real value` `test eth` `faucet` `not be reviewed` `automated ci` …
+4. **PR 几乎不合并**：合并率低于 20% 且总 PR ≥ 200 条。
+5. **仓库很久没动**：`pushed_at` 超过 **45 天**。
 
-再加上全局检测的三条。加到 `EXCLUDE_PHRASES` 和 `RE_*` 里就能扩。
+第 4、5 条以前只压分、不改判定，于是那些行照样顶着「真实」的牌子排在前面
+—— 判定是给人看的**第一眼**，分数是第二眼。第一眼错了，后面再准也没用。
+
+再加上全局检测的三条（跨仓库重复标题 / 同仓库批量模板 / 代币赏金）。加到 `EXCLUDE_PHRASES` 和 `RE_*` 里就能扩。
 
 ### 先过一道门槛：它到底是不是「发钱的活」
 
@@ -212,6 +220,16 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --top 5
 却因为标题里有 "Bounty" 被搜回来，还排进了第 10-13 名。
 
 加上门槛后，同一次扫描从 111 条降到 101 条，前 15 名全是真有凭据的活。
+
+还有一类要单独排掉：**写明是 0 元的赏金**。
+
+`EliCunninghamDev/haiku-core#1` 的标题是 `[BOUNTY] Add printHaiku() (Reward: $0.00 USDC)`，
+标签里甚至直接挂着 `0-usdc`，正文表格写着 `Escrow: Not funded`。
+它挂着 bounty 标签、方括号里写着 BOUNTY，一路通过所有关卡，拿了 50.4 分排进前十。
+
+判据要求同时满足两条才拦：①确实出现零金额写法 ②别处也没有正数
+—— 只凭第一条会把「预算 $0 起，最高 $500」这种真活误杀。
+`payout: 0.5 ETH` 也不会被当成 0（正则要求 0 后面不许再跟数字或小数点）。
 
 ## 两个问题，两栏答案
 

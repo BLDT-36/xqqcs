@@ -308,6 +308,16 @@ TITLE_BOUNTY = "__title__"
 # 但要求括号前不是单词字符（避免 `[BugBountyTracker]` 这种代码标识符被误捕）。
 _RE_TITLE_BOUNTY = re.compile(r"(?:^|[^A-Za-z0-9_])[\[(][^\])]*?(?:bounty|赏金)", re.I)
 
+# 「赏金」写明是 0 元 —— 这不是少，是没有。
+# 实测 EliCunninghamDev/haiku-core#1：标题 `[BOUNTY] ... (Reward: $0.00 USDC)`，
+# 标签是 bounty + usdc + **0-usdc**，正文表格里写「Escrow: Not funded」。
+# 它挂着 bounty 标签、方括号写着 BOUNTY，于是一路通过所有关卡，拿了 50.4 分。
+_RE_ZERO_REWARD = re.compile(
+    r"(?:reward|bounty|prize|payout|amount)\s*[:：]?\s*(?:US)?\$?\s*0(?:\.0+)?(?![\d.])\s*(?:USDC|USDT|USD)?",
+    re.I,
+)
+
+
 _pay_cache = {}
 
 
@@ -341,9 +351,18 @@ def looks_like_bounty(issue):
     还排进了第 10-13 名。它不是赏金任务，它是游戏里的一件装备。
     """
     labels = [l.get("name", "") for l in issue.get("labels", [])]
-    if bounty_label_of(labels, issue.get("title") or ""):
+    title = issue.get("title") or ""
+    body = issue.get("body") or ""
+    amt = extract_amount(title, body)
+    # 写着「Reward: $0.00」的不是赏金，是招募，或者是有人把模板抄错了。
+    # 判据要求同时满足两条：①确实出现零金额写法 ②别处也没有正数
+    # —— 只凭第一条会把「预算 $0 起，最高 $500」这种真活误杀。
+    if amt <= 0 and (_RE_ZERO_REWARD.search(title)
+                     or _RE_ZERO_REWARD.search(body[:1200])):
+        return False
+    if bounty_label_of(labels, title):
         return True
-    return extract_amount(issue.get("title") or "", issue.get("body") or "") > 0
+    return amt > 0
 
 
 def pay_score(open_n, maintainer_completed, maintainer_rejected, self_closed):
@@ -492,6 +511,8 @@ DRY_DAYS = 120
 # 成本：每个仓库 2 次 GraphQL（总数 + 已合数），比付款历史还便宜。
 MERGE_FLOOR = 0.20      # 合并率低于这个就认为不干活
 MERGE_SAMPLE = 200      # 总 PR 少于这个数时样本太薄，只轻判
+# 仓库多久没推代码就算凉了。45 天是宽松线：真在发赏金的项目都在 10 天内。
+STALE_DAYS = 45
 
 _merge_cache = {}
 
@@ -706,7 +727,12 @@ def days_old(iso):
 
 
 RE_TESTISH = re.compile(
-    r"(demo|sample|example|test|e2e|pipeline|sandbox|playground|template|fixture|mock)",
+    r"(demo|sample|example|test|e2e|pipeline|sandbox|playground|template|fixture|mock)"
+    # 名字里带 bounty 的工具仓（bounty-scout / bounty-bot / bounty-watch / bounty-hunter）
+    # 本身就是「找赏金」的工具，不是发赏金的甲方。
+    # 实测 ariahendrawan-sudo/project-a 每周自动发一篇《Bounty Scout — 日期》，
+    # 15 个 PR 合了 2 个，59 天没动，0 star —— 却排在第 1 名。
+    r"|(?:bounty|bug)[-_.]?(?:scout|bot|watch|hunter|radar|finder|tracker)",
     re.I,
 )
 # 从 issue 标签里挑出的 bounty 类标签才去查历史。
@@ -784,6 +810,35 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     archived = bool(repo.get("archived"))
 
     verdict, hits = classify(repo_name, body, labels, siblings, archived)
+
+    # 先算两件「足以单独否定这条活」的事，再打分。
+    # 它们不看赏金写得多漂亮，因为这两件事恰恰是赏金的兑现通道：
+    # 代码不合进去、或者仓库本身已经凉了，钱再多也轮不到你。
+    merge_rate = None
+    merge_note = "未查"
+    if merge is not None and merge.get("ok"):
+        merge_rate = merge.get("rate")
+        mt, mm = merge.get("total", 0), merge.get("merged", 0)
+        merge_note = "没有 PR" if merge_rate is None else f"{mm}/{mt}"
+
+    merge_dead = (merge_rate is not None and merge_rate < MERGE_FLOOR
+                  and merge.get("total", 0) >= MERGE_SAMPLE)
+
+    # 仓库多久没推过代码。45 天是个宽松的线：真在发赏金的项目都是个位数天。
+    # 实测判错的几条：WillSmithTE/qdrant-qdrant 173 天、tine1117/oss-hunter-livefire 166 天、
+    # ariahendrawan-sudo/project-a 59 天 —— 而真项目 paraspell 3 天、HELPDESK 7 天。
+    repo_days = days_old(repo.get("pushed_at")) if repo else None
+    stale = repo_days is not None and repo_days > STALE_DAYS
+
+    # 这两条以前只压分不改判定，于是它们照样顶着「真实」的牌子排在前面。
+    # 判定是给人看的第一眼信息，分数是第二眼 —— 第一眼错了，后面再准也没用。
+    if merge_dead:
+        verdict = "SUSPECT"
+        hits.append(f"PR 几乎不合并（{merge_note}）")
+    if stale:
+        if verdict == "REAL":
+            verdict = "SUSPECT"
+        hits.append(f"仓库 {int(repo_days)} 天没动")
 
     # 1) 赏金 0-25
     amt = extract_amount(title, body)
@@ -902,16 +957,6 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     # 这一维和「赏金」完全独立 —— 不管项目用不用 bounty 标签，都有 PR 记录。
     # 实测 Ayush441-python/AUREN：179 条 issue 全挂 [Bug Bounty]，281 个 PR，合并 1 个。
     # 它靠「0 评论 + 写了金额」白吃了竞争分与赏金分，排到了第一名。
-    merge_rate = None
-    merge_note = "未查"
-    if merge is not None and merge.get("ok"):
-        merge_rate = merge.get("rate")
-        mt, mm = merge.get("total", 0), merge.get("merged", 0)
-        if merge_rate is None:
-            merge_note = "没有 PR"
-        else:
-            merge_note = f"{mm}/{mt}"
-
     # 判定封顶：这才是真正的过滤器
     if verdict == "FARM":
         total = min(total, 12.0)
@@ -921,8 +966,6 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     # 合并率极低时直接压分（不是降档，是压分）——
     # 因为这不是「优先级低一点」，是「这条路根本不通」。
     # 阈值 20%：实测真项目最低 57%（hanzoai/cloud），假项目最高 2.8%（lateralus）。
-    merge_dead = (merge_rate is not None and merge_rate < MERGE_FLOOR
-                  and merge.get("total", 0) >= MERGE_SAMPLE)
     if merge_dead:
         total = min(total, 15.0)
 
@@ -965,6 +1008,16 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     # 实测排序效果：AUREN 从第 1 名掉到筛选线之外。
     if merge_dead:
         tier += 2
+
+    # 「没查到」不能排在「查过且不错」前面。
+    # 一次网络抖动就会让一批行拿中性 9 分，而它们的中性分和真好项目的高分
+    # 在排序里是同权的 —— 于是抖动一下，假项目就浮上来了。
+    # 实测：某轮扫描代理抖了一次，28 条「真实」里有 9 条写着「未查」。
+    # 单独查一遍它们其实都很好（hanzoai/s3 甚至是 4/6 维护者确认）。
+    # 所以降一档，但不动分数 —— 分数表达「这条值多少」，档次表达「多可信」。
+    unmeasured = payout is None or (merge is not None and not merge.get("ok"))
+    if unmeasured:
+        tier += 1
 
     return {
         "score": round(max(0.0, min(100.0, total)), 1),
