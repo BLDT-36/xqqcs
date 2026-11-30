@@ -290,6 +290,22 @@ class TestTitleBounty(unittest.TestCase):
         # 光有 "bounty" 这个词、没有方括号标记，也认不出是真的赏金
         self.assertIsNone(bs.bounty_label_of([], "add bounty docs"))
 
+    def test_qualified_bracket_is_a_bounty(self):
+        # 实测 Ayush441-python/AUREN：179 条 issue 挂的是
+        # `[Bug Bounty] …` / `[Maths Bounty] …` / `[API Integration Bounty] …`，
+        # 旧正则只认方括号里**恰好**是 bounty 两个字，于是这 179 条全成了「没有赏金」
+        # → 查不到付款历史 → 白拿 9 分中性分 → 四条同时排进前四名。
+        for t in ("[Bug Bounty] /attest/encode accepts Builder Codes rejected by Base",
+                  "[Maths Bounty] Untradable / Zero-ADV holdings mask illiquidity",
+                  "[API Integration Bounty] Autonomous Institutional Risk",
+                  "[Bug bounty] Wallet values MSTRc at a $385 BTC proxy"):
+            self.assertEqual(bs.bounty_label_of([], t), bs.TITLE_BOUNTY, t)
+
+    def test_code_identifier_is_not_a_bounty(self):
+        # 括号前紧贴单词字符的，多半是代码标识符，不是赏金标记
+        self.assertIsNone(bs.bounty_label_of([], "fix BugBountyTracker[BugBounty] path"))
+        self.assertIsNone(bs.bounty_label_of([], "rename $x[bounty] variable"))
+
 
 class TestScoreOne(unittest.TestCase):
     def _issue(self, title="Fix the parser, $100", body="See `src/parse.py` line 12.",
@@ -373,18 +389,35 @@ class TestScoreOne(unittest.TestCase):
         self.assertEqual(m["tier"], 0)
 
     def test_sort_puts_priced_first_even_with_lower_score(self):
-        priced = {"meta": {"tier": 0, "score": 20.0, "age_days": 40}}
-        unpriced = {"meta": {"tier": 1, "score": 90.0, "age_days": 1}}
+        priced = {"meta": {"tier": 0, "score": 20.0, "age_days": 40, "verdict": "REAL"}}
+        unpriced = {"meta": {"tier": 1, "score": 90.0, "age_days": 1, "verdict": "REAL"}}
         got = sorted([unpriced, priced], key=bs.sort_key)
         self.assertIs(got[0], priced)
 
     def test_sort_within_tier_uses_score_then_age(self):
-        a = {"meta": {"tier": 0, "score": 50.0, "age_days": 9}}
-        b = {"meta": {"tier": 0, "score": 50.0, "age_days": 2}}
-        c = {"meta": {"tier": 0, "score": 70.0, "age_days": 30}}
+        a = {"meta": {"tier": 0, "score": 50.0, "age_days": 9, "verdict": "REAL"}}
+        b = {"meta": {"tier": 0, "score": 50.0, "age_days": 2, "verdict": "REAL"}}
+        c = {"meta": {"tier": 0, "score": 70.0, "age_days": 30, "verdict": "REAL"}}
         got = sorted([a, b, c], key=bs.sort_key)
         self.assertEqual([r["meta"]["score"] for r in got], [70.0, 50.0, 50.0])
         self.assertEqual(got[1]["meta"]["age_days"], 2)
+
+    def test_real_beats_suspect_even_when_suspect_has_amount(self):
+        # 实测踩过的坑：判成「疑」、已经封顶 30 分的假项目，
+        # 只要标题写个 `$175` 就带着 25 分压在 63.9 分的真任务前面，
+        # 表格看起来像「分低的排前面」。先问碰不碰得，再问值多少。
+        fake = {"meta": {"tier": 0, "score": 25.0, "age_days": 0.2,
+                         "verdict": "SUSPECT"}}
+        real = {"meta": {"tier": 1, "score": 63.9, "age_days": 0.2,
+                         "verdict": "REAL"}}
+        got = sorted([fake, real], key=bs.sort_key)
+        self.assertIs(got[0], real)
+
+    def test_farm_always_last(self):
+        farm = {"meta": {"tier": 0, "score": 12.0, "age_days": 0.1, "verdict": "FARM"}}
+        susp = {"meta": {"tier": 1, "score": 20.0, "age_days": 9, "verdict": "SUSPECT"}}
+        got = sorted([farm, susp], key=bs.sort_key)
+        self.assertIs(got[0], susp)
 
     # ---- 从来没兑现过的项目要再降一档 ----
 
@@ -517,6 +550,77 @@ class TestRepoBoard(unittest.TestCase):
         # 1185 条开着、0 条兑现：那是垃圾堆，不是「活多」
         board = bs.repo_board([self._row("a/pile", n=i) for i in range(1, 25)], {})
         self.assertEqual(board[0]["stock"], 0.0)
+
+
+class TestMergeHealth(unittest.TestCase):
+    """合并率：一个付钱的项目，至少得先把代码合进去。
+
+    实测 12 个仓库，真付钱与从不付钱两类之间**没有重叠**：
+      真项目最低 57.1%（hanzoai/cloud），假项目最高 2.8%（lateralus-lang）。
+    所以这一维比「付款历史」更根本 —— 而且它跟用不用 bounty 标签无关。
+    """
+
+    def _issue(self, title="Fix the parser, $100"):
+        import datetime as dt
+        created = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+                   - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {
+            "title": title, "body": "See `src/parse.py` line 12.",
+            "comments": 0, "created_at": created,
+            "html_url": "https://github.com/a/one/issues/1",
+            "labels": [],
+            "repository_url": "https://api.github.com/repos/a/one",
+            "number": 1,
+        }
+
+    def _repo(self):
+        import datetime as dt
+        pushed = (dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+                  - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"stargazers_count": 100, "pushed_at": pushed,
+                "language": "Python", "archived": False}
+
+    def test_dead_merge_rate_caps_score(self):
+        # 实测 Ayush441-python/AUREN：281 个 PR、合并 1 个（0.4%），
+        # 却因为「0 评论 + 写了 $50」排到第一名
+        it = self._issue("[Bug Bounty] /attest/encode accepts Builder Codes")
+        merge = {"total": 281, "merged": 1, "rate": 1 / 281, "ok": True}
+        m = bs.score_one(it, self._repo(), 0, payout=None, merge=merge)
+        self.assertLessEqual(m["score"], 15.0)
+        self.assertTrue(m["merge_dead"])
+
+    def test_healthy_merge_rate_is_not_penalised(self):
+        it = self._issue()
+        merge = {"total": 1694, "merged": 1296, "rate": 1296 / 1694, "ok": True}
+        m = bs.score_one(it, self._repo(), 0, payout=None, merge=merge)
+        self.assertFalse(m["merge_dead"])
+        self.assertGreater(m["score"], 15.0)
+
+    def test_thin_sample_is_not_judged(self):
+        # 只有 3 个 PR、合了 0 个 —— 新仓库还没开始合，不能判死
+        it = self._issue()
+        merge = {"total": 3, "merged": 0, "rate": 0.0, "ok": True}
+        m = bs.score_one(it, self._repo(), 0, payout=None, merge=merge)
+        self.assertFalse(m["merge_dead"])
+
+    def test_unknown_merge_is_neutral(self):
+        # 没有 token / 网络失败：不知道就别罚
+        it = self._issue()
+        m = bs.score_one(it, self._repo(), 0, payout=None, merge=None)
+        self.assertFalse(m["merge_dead"])
+        self.assertEqual(m["merge_note"], "未查")
+
+    def test_merge_dead_sinks_in_sort_order(self):
+        it = self._issue("[Bug Bounty] x")
+        dead = bs.score_one(it, self._repo(), 0, payout=None,
+                            merge={"total": 281, "merged": 1,
+                                   "rate": 1 / 281, "ok": True})
+        live = bs.score_one(it, self._repo(), 0, payout=None,
+                            merge={"total": 1694, "merged": 1296,
+                                   "rate": 1296 / 1694, "ok": True})
+        a = {"title": "x", "repo": "dead/repo", "number": 1, "url": "", "meta": dead}
+        b = {"title": "x", "repo": "live/repo", "number": 1, "url": "", "meta": live}
+        self.assertEqual(sorted([a, b], key=bs.sort_key)[0]["repo"], "live/repo")
 
 
 if __name__ == "__main__":

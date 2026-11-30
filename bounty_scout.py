@@ -269,7 +269,13 @@ _RE_BOUNTY_LABEL = re.compile(r"bounty|reward|\bpaid\b|💎|💰", re.I)
 # 实测 bad-antics/lateralus-lang：按标签查 closed = 0，按标题查 closed = 15 —— 同一个仓库，
 # 差了一个量级。只认标签会把这类项目整批判成「无成交记录」。
 TITLE_BOUNTY = "__title__"
-_RE_TITLE_BOUNTY = re.compile(r"\[(?:bounty|赏金)\]", re.I)
+# 标题式赏金的写法比想的多。一开始只认 `[bounty]` / `[赏金]` 这两个字面量，
+# 于是 `[Bug Bounty] …`、`[Maths Bounty] …`、`[API Integration Bounty] …`
+# 全被当成「没有赏金」→ 查不到付款历史 → 拿 9 分中性分 → 排到前面。
+# 实测 Ayush441-python/AUREN 前四名就是这么来的。
+# 现在的规则：方括号里**任意位置**出现 bounty / 赏金就算，
+# 但要求括号前不是单词字符（避免 `[BugBountyTracker]` 这种代码标识符被误捕）。
+_RE_TITLE_BOUNTY = re.compile(r"(?:^|[^A-Za-z0-9_])[\[(][^\])]*?(?:bounty|赏金)", re.I)
 
 _pay_cache = {}
 
@@ -403,6 +409,72 @@ query($q:String!){
 # 120 天：四个月。低于这个数可能是维护者忙、在攒批次、等审计；
 # 超过四个月没有任何一条被确认，就不该指望下一个 PR 会遇到活人。
 DRY_DAYS = 120
+
+
+# ---- 合并率：比付款历史更根本的一维 ----
+#
+# 一个付钱的项目，至少得先把代码合进去。合并率是个**伪造不了**的数：
+# 你不能假装合并了 PR。而它跟「有没有赏金标签」完全无关 ——
+# 不管项目用不用 bounty 标签，都有 PR 记录。
+#
+# 实测 12 个仓库（2026-11-29，`_dbg_pr.py`），两类之间**没有重叠**：
+#
+#   真付钱          总 PR   已合   合并率
+#   MisakaNet        2989   2355   78.8%
+#   hyperlane        7747   6029   77.8%
+#   paraspell        1694   1296   76.5%
+#   HELPDESK.AI      1774   1324   74.6%
+#   AncientBeast     1131    750   66.3%
+#   hanzoai/cloud      70     40   57.1%
+#
+#   假项目          总 PR   已合   合并率
+#   lateralus-lang    609     17    2.8%   （283 条 open bounty，15 条关闭全是自关）
+#   AUREN             281      1    0.4%   （179 条 issue 挂 [Bug Bounty]，281 个 PR 全没合）
+#   oss-hunter        201      0    0.0%
+#   SecureBananaLabs 8040      0    0.0%
+#   madin-ll           14      0    0.0%
+#
+# 真项目最低 57%，假项目最高 2.8%，中间 54 个百分点的空白带。
+# 所以阈值取 20%：低于它的，几乎不可能是在真的往下合并代码。
+#
+# 成本：每个仓库 2 次 GraphQL（总数 + 已合数），比付款历史还便宜。
+MERGE_FLOOR = 0.20      # 合并率低于这个就认为不干活
+MERGE_SAMPLE = 200      # 总 PR 少于这个数时样本太薄，只轻判
+
+_merge_cache = {}
+
+_GQL_COUNT = """
+query($a:String!,$b:String!){
+  total:  search(query:$a, type:ISSUE, first:1){ issueCount }
+  merged: search(query:$b, type:ISSUE, first:1){ issueCount }
+}
+"""
+
+
+def merge_health(repo_name):
+    """查一个仓库的 PR 合并率。返回 {"total","merged","rate","ok"}。
+
+    ok=False 表示没查到（无 token / 网络 / 额度），打分时按未知处理。
+    """
+    if repo_name in _merge_cache:
+        return _merge_cache[repo_name]
+
+    empty = {"total": 0, "merged": 0, "rate": None, "ok": False}
+    try:
+        d = graphql(_GQL_COUNT, {"a": f"repo:{repo_name} type:pr",
+                                 "b": f"repo:{repo_name} type:pr is:merged"})
+        total = int(d["total"]["issueCount"])
+        merged = int(d["merged"]["issueCount"])
+    except Exception as e:
+        print(f"  [合并率] {repo_name}: {type(e).__name__}", file=sys.stderr)
+        _merge_cache[repo_name] = empty
+        return empty
+
+    res = {"total": total, "merged": merged,
+           "rate": (merged / total) if total else None, "ok": True}
+    _merge_cache[repo_name] = res
+    return res
+
 
 
 def pay_history(repo_name, label):
@@ -640,13 +712,15 @@ PAYABLE_HINT = {
 
 # ---------------------------------------------------------------- 打分
 
-def score_one(issue, repo, siblings, payout=None):
+def score_one(issue, repo, siblings, payout=None, merge=None):
     """六维打分，满分 100。
 
         赏金 0-25 / 竞争 0-20 / 新鲜 0-12 / 仓库健康 0-12 / 可做性 0-11 / 付款历史 0-20
 
     payout 传 None 表示这次拿不到付款历史（离线、额度用尽），那一维给中性分，
     不奖不罚 —— 宁可不知道，也不要拿「猜」当成「查过」。
+
+    merge 传 None 同理（拿不到合并率）。传 dict 时是 merge_health() 的返回值。
 
     """
     title = issue.get("title") or ""
@@ -772,11 +846,33 @@ def score_one(issue, repo, siblings, payout=None):
 
     total = pay + comp + fresh + health + feas + payout_score
 
+    # 合并率：如果这个项目根本不合并别人提的 PR，赏金写得再漂亮也拿不到。
+    # 这一维和「赏金」完全独立 —— 不管项目用不用 bounty 标签，都有 PR 记录。
+    # 实测 Ayush441-python/AUREN：179 条 issue 全挂 [Bug Bounty]，281 个 PR，合并 1 个。
+    # 它靠「0 评论 + 写了金额」白吃了竞争分与赏金分，排到了第一名。
+    merge_rate = None
+    merge_note = "未查"
+    if merge is not None and merge.get("ok"):
+        merge_rate = merge.get("rate")
+        mt, mm = merge.get("total", 0), merge.get("merged", 0)
+        if merge_rate is None:
+            merge_note = "没有 PR"
+        else:
+            merge_note = f"{mm}/{mt}"
+
     # 判定封顶：这才是真正的过滤器
     if verdict == "FARM":
         total = min(total, 12.0)
     elif verdict == "SUSPECT":
         total = min(total, 30.0)
+
+    # 合并率极低时直接压分（不是降档，是压分）——
+    # 因为这不是「优先级低一点」，是「这条路根本不通」。
+    # 阈值 20%：实测真项目最低 57%（hanzoai/cloud），假项目最高 2.8%（lateralus）。
+    merge_dead = (merge_rate is not None and merge_rate < MERGE_FLOOR
+                  and merge.get("total", 0) >= MERGE_SAMPLE)
+    if merge_dead:
+        total = min(total, 15.0)
 
     # 「写没写金额」不进分数，只进排序档次。
     # 一开始试过直接封顶 45 分，结果前 12 名全并列 45.0 —— 区分度被削平了，
@@ -813,6 +909,11 @@ def score_one(issue, repo, siblings, payout=None):
     if dry_project:
         tier += 1
 
+    # 合并率过低是「这条路不通」，比「优先级低」严重得多，单独落一个更低的档。
+    # 实测排序效果：AUREN 从第 1 名掉到筛选线之外。
+    if merge_dead:
+        tier += 2
+
     return {
         "score": round(max(0.0, min(100.0, total)), 1),
         "raw": round(pay + comp + fresh + health + feas + payout_score, 1),
@@ -828,6 +929,9 @@ def score_one(issue, repo, siblings, payout=None):
         "history": round(payout_score, 1),
         "history_note": payout_note,
         "activity_note": activity_note,
+        "merge_rate": (round(merge_rate, 4) if merge_rate is not None else None),
+        "merge_note": merge_note,
+        "merge_dead": merge_dead,
         "amount": amt,
         "age_days": round(age, 1),
         "comments": comments,
@@ -841,15 +945,28 @@ def score_one(issue, repo, siblings, payout=None):
 
 TAG = {"REAL": "真", "SUSPECT": "疑", "FARM": "假"}
 
+# 排序第一维：这条东西**能不能碰**。真实 > 存疑 > 农场。
+#
+# 一开始排序只看 tier（写没写金额），结果踩了两次同一个坑：
+# 那些被判定成「疑」、已经封顶 30 分的假项目，只要标题里写个 `$175`，
+# 就带着 25 分压在了 63.9 分的真任务前面 ——
+# 表格看起来像是「分低的排前面」，实际是排序口径错了。
+#
+# 真假和「值不值得」是两个问题：先回答「碰不碰得」，再回答「值多少」。
+# verdict 已经在分数里体现过（FARM 封 12、SUSPECT 封 30），
+# 所以把它提到排序第一维不会重复惩罚，只是不再让封顶后的低分靠金额插队。
+_VERDICT_RANK = {"REAL": 0, "SUSPECT": 1, "FARM": 2}
+
 
 def sort_key(row):
-    """排序：先按「写没写金额」分档，再比分数，最后同分按天序。
+    """排序：真假 → 前提档次 → 分数 → 天序。
 
     分数本身不动，只改顺序。这样表格里的分数仍然可读、可比，
     而真正能直接换成钱的那些会排在前面。
     """
     m = row["meta"]
-    return (m.get("tier", 1), -m["score"], m["age_days"])
+    return (_VERDICT_RANK.get(m.get("verdict"), 1),
+            m.get("tier", 1), -m["score"], m["age_days"])
 
 
 def render(rows, top):
@@ -891,6 +1008,7 @@ def render(rows, top):
             f" + 兑现{m.get('history', 0):>4}"
             f"{'  (' + m.get('history_note', '') + ')' if m.get('history_note') else ''}"
             f"{'  [付款 ' + m.get('activity_note', '') + ']' if m.get('activity_note') and m.get('activity_note') != '未查' else ''}"
+            f"{'  [合并 ' + m.get('merge_note', '') + ']' if m.get('merge_dead') else ''}"
             f"{cap}"
         )
 
@@ -900,7 +1018,8 @@ def write_csv(rows, path):
         w = csv.writer(f)
         w.writerow(["score", "tier", "verdict", "payable", "repo", "number", "title",
                     "amount_usd", "comments", "age_days", "language", "stars",
-                    "history", "history_note", "activity_note", "hits", "url"])
+                    "history", "history_note", "activity_note",
+                    "merge_rate", "merge_note", "hits", "url"])
         for r in rows:
             m = r["meta"]
             w.writerow([m["score"], m.get("tier", 1), m["verdict"], m["payable"],
@@ -909,6 +1028,7 @@ def write_csv(rows, path):
                         m["lang"], m["stars"],
                         m.get("history", ""), m.get("history_note", ""),
                         m.get("activity_note", ""),
+                        m.get("merge_rate", ""), m.get("merge_note", ""),
                         "; ".join(m["hits"]), r["url"]])
     print(f"\n[csv] {path}")
 
@@ -941,6 +1061,9 @@ def load_csv(path):
                     "history": hist,
                     "history_note": d.get("history_note") or "",
                     "activity_note": d.get("activity_note") or "",
+                    "merge_rate": (float(d["merge_rate"]) if d.get("merge_rate") else None),
+                    "merge_note": d.get("merge_note") or "未查",
+                    "merge_dead": False,
                     "hits": [h for h in (d.get("hits") or "").split("; ") if h],
                 },
             })
@@ -1181,31 +1304,42 @@ def enrich_payout(rows, issue_by_key, limit_issues=MAX_ENRICH_ISSUES,
         print(f"  补查付款历史：{len(order)} 个仓库 × 1 次 GraphQL", file=sys.stderr)
 
     lookup = {}
+    merges = {}
     for repo_name, label in order:
         hist = pay_history(repo_name, label)
         if hist.get("ok"):
             lookup[repo_name] = hist
+        else:
             if not quiet:
-                print(f"     {repo_name:<40} 维护者确认 {hist['maint_completed']:>3}"
-                      f" / 自关 {hist['self_closed']:>3}"
-                      f"{'  (样本已截断)' if hist['capped'] else ''}", file=sys.stderr)
-        elif not quiet:
-            print(f"     {repo_name:<40} 查询失败，保留「未查」", file=sys.stderr)
+                print(f"     {repo_name:<40} 查询失败，保留「未查」", file=sys.stderr)
+            continue
+        # 合并率：不管有没有 bounty 标签都查得出来，比付款历史更普适
+        mh = merge_health(repo_name)
+        if mh.get("ok"):
+            merges[repo_name] = mh
+        if not quiet:
+            rate = mh.get("rate")
+            rtxt = f"{rate*100:.1f}%" if rate is not None else "没有 PR"
+            print(f"     {repo_name:<40} 维护者确认 {hist['maint_completed']:>3}"
+                  f" / 自关 {hist['self_closed']:>3}"
+                  f" / 合并 {rtxt:>7}"
+                  f"{'  (样本已截断)' if hist['capped'] else ''}", file=sys.stderr)
         time.sleep(0.4)  # graphql 5000/小时，不用省
 
-    if not lookup:
+    if not lookup and not merges:
         return rows
 
     # 用真数据重算这些仓库的分数
     for r in rows:
         hist = lookup.get(r["repo"])
-        if not hist:
+        mh = merges.get(r["repo"])
+        if hist is None and mh is None:
             continue
         it = issue_by_key.get((r["repo"], r["number"]))
         if not it:
             continue
         repo = _repo_cache.get(r["repo"], {})
-        r["meta"] = score_one(it, repo, 0, payout=hist)
+        r["meta"] = score_one(it, repo, 0, payout=hist, merge=mh)
     return rows
 
 
