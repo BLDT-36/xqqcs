@@ -1825,5 +1825,10 @@ def main():
     return 0
 
 
+def cli():
+    """Console-script entry point: `bounty-scout --top 3`."""
+    sys.exit(main())
+
+
 if __name__ == "__main__":
     sys.exit(main())

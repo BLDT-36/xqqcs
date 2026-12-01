@@ -421,10 +421,10 @@ def main(argv):
         return 0 if d["call"] == "可投" else 1
 
     if len(args) != 2 or "/" not in args[0]:
-        print("usage: python pr_check.py OWNER/REPO ISSUE_NUMBER [--json]",
-              file=sys.stderr)
-        print("       python pr_check.py OWNER/REPO [--label 'good first issue']"
+        print("usage: pr-check OWNER/REPO ISSUE_NUMBER [--json]", file=sys.stderr)
+        print("       pr-check OWNER/REPO [--label 'good first issue']"
               " [--limit 40] [--json]", file=sys.stderr)
+        print("       (from a checkout: python pr_check.py ...)", file=sys.stderr)
         return 2
 
     repo, number = args[0], int(args[1])
@@ -492,7 +492,7 @@ def main(argv):
     return 0 if level == "可投" else 1
 
 
-if __name__ == "__main__":
+def _utf8_streams():
     try:
         for stream in (sys.stdout, sys.stderr):
             if not stream.isatty():
@@ -501,4 +501,14 @@ if __name__ == "__main__":
                 stream.reconfigure(errors="replace")
     except Exception:
         pass
+
+
+def cli():
+    """Console-script entry point: `pr-check OWNER/REPO 123`."""
+    _utf8_streams()
+    sys.exit(main(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    _utf8_streams()
     sys.exit(main(sys.argv[1:]))

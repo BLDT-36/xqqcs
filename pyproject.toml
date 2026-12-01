@@ -1,14 +1,41 @@
 [project]
 name = "bounty-scout"
 version = "1.9.0"
-description = "Score GitHub bounty issues by whether they are worth your time — verdict first, score second."
+description = "Score GitHub bounty issues, and check whether the issue you picked is already taken — verdict first, score second."
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
+authors = [{ name = "BLDT-36" }]
+keywords = [
+    "bounties",
+    "open-source",
+    "github",
+    "pull-request",
+    "contributing",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Quality Assurance",
+]
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/BLDT-36/xqqcs"
+Issues = "https://github.com/BLDT-36/xqqcs/issues"
+
+[project.scripts]
+bounty-scout = "bounty_scout:cli"
+pr-check = "pr_check:cli"
 
 [tool.setuptools]
 py-modules = ["bounty_scout", "pr_check"]
