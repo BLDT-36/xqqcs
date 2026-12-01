@@ -183,6 +183,41 @@ def closed_batches(closed_unmerged, min_size=5, window_hours=24):
     return out
 
 
+_STEM_WORDS = 4
+
+
+def title_stem(title, words=_STEM_WORDS):
+    """The first few words of a title, as a batch fingerprint.
+
+    `bounty_scout._sig` strips digits and punctuation, which is right for
+    "billboard placement list, $150" but wrong here: a farm that enumerates
+    targets ("Document privacy notes for alpha", "... for beta") keeps every
+    word, so nothing ever groups.  A prefix groups the enumeration while still
+    separating genuinely different asks.
+    """
+    cleaned = re.sub(r"[^a-z0-9 ]+", " ", (title or "").lower())
+    return " ".join(cleaned.split()[:words])
+
+
+def templated_titles(issues, min_seen=3):
+    """Issue numbers whose title is one of `min_seen` or more of the same shape.
+
+    A repo with thirty issues called "Document X" is not offering thirty tasks,
+    it is running a generator.  Returns {number: how many share its shape}.
+    """
+    groups = {}
+    for issue in issues:
+        stem = title_stem(issue.get("title"))
+        if stem:
+            groups.setdefault(stem, []).append(issue["number"])
+    out = {}
+    for numbers in groups.values():
+        if len(numbers) >= min_seen:
+            for number in numbers:
+                out[number] = len(numbers)
+    return out
+
+
 def verdict(issue, collision_pr, why, newcomer_days, merged_sample, batches,
             me="", strength="ref", outsiders=0):
     """-> (level, [reasons]).  level is 别投 / 已提交 / 三思 / 可投."""
@@ -274,6 +309,18 @@ def opt_value(argv, name):
     return None
 
 
+def soften_templated(level, reasons, repeats):
+    """Move a clean candidate to "think twice" when its title is a template.
+
+    A shared title shape is not proof of a farm, so this asks rather than
+    refuses: the candidate stays visible, with the count in front of it.
+    """
+    if repeats and level == "可投":
+        return "三思", ["同仓库另有 %d 条同模板标题，先确认这不是批量铺的任务"
+                        % (repeats - 1)] + list(reasons)
+    return level, reasons
+
+
 def repo_survey(repo, label=None, limit=40):
     """Judge every candidate issue in one repo, in one pass.
 
@@ -298,17 +345,22 @@ def repo_survey(repo, label=None, limit=40):
     issues = [i for i in paged("/repos/%s/issues" % repo, params, cap=limit * 3)
               if "pull_request" not in i][:limit]
 
+    templated = templated_titles(issues)
+
     rows = []
     for issue in issues:
         hit, why, strength = collision(open_prs, issue["number"],
                                        issue.get("title") or "")
         level, reasons = verdict(issue, hit, why, newcomer, len(merged), batches,
                                  me=me, strength=strength, outsiders=outsiders)
+        repeats = templated.get(issue["number"], 0)
+        level, reasons = soften_templated(level, reasons, repeats)
         rows.append({
             "number": issue["number"],
             "title": issue.get("title"),
             "level": level,
             "reasons": reasons,
+            "templated": repeats,
             "age_days": round(days_since(parse_iso(issue.get("created_at"))) or 0, 1),
         })
 
@@ -359,6 +411,7 @@ def repo_survey(repo, label=None, limit=40):
         "outsiders_merged": outsiders,
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
         "candidates": len(rows),
+        "templated": len(templated),
         "issues": rows,
         "free": free,
     }
@@ -384,6 +437,9 @@ def render_survey(d):
     print("  外部贡献者（不含你）被合并过的：%d 人" % d["outsiders_merged"])
     if d["batches"]:
         print("  批量被整批关掉的人：%d 个" % len(d["batches"]))
+    if d["templated"]:
+        print("  ⚠ 有 %d 条标题是同一个模板套出来的 —— 那不是 %d 个任务，是一个生成器"
+              % (d["templated"], d["templated"]))
     if d["closed_sampled"] >= 300:
         print("  ⚠ 抽样到 300 条就停了，真实 PR 数更多 —— 上面这些数都是下界")
     print()

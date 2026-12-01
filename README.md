@@ -381,6 +381,13 @@ python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
 这两行合起来才是完整答案。早先版本只给一个词，于是 `cyclonedx` 这种明明很欢迎外人的仓库，
 会因为唯一一条 good-first-issue 恰好被人占了而显示「别碰」——把「这批没活」说成了「这地方不收人」。
 
+**一个仓库挂着三十个 good-first-issue，可能一个活都没有。** 二十条标题叫
+「Document privacy notes for alpha」「… for beta」的候选，不是二十个任务，是一个生成器。
+现在会把前三四个词相同的候选标出来，并且只降一档（可投 → 三思），
+因为它只是形状可疑，不是证据：真仓库也会连着开三条「Add unit tests for …」。
+数字留在指纹里是故意的——「Upgrade Django 3 to 4」和「4 to 5」去掉数字就并成一条了，
+那种提醒没人敢信，不如不给。
+
 ### 三个反直觉的地方
 
 **`author_association: NONE` 不等于「陌生人」。** 一开始拿这个字段算「外人合并率」，
@@ -426,7 +433,7 @@ python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
 python -m unittest discover -s tests -v
 ```
 
-147 个用例（`bounty_scout` 105 + `pr_check` 35 + 代理读取 7），全部离线，不依赖网络。
+159 个用例（`bounty_scout` 105 + `pr_check` 47 + 代理读取 7），全部离线，不依赖网络。
 
 ## License
 
