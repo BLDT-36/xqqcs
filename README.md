@@ -339,7 +339,8 @@ python bounty_scout.py --from-csv examples/bounties-sample.csv --board
 实际是有人已经开了 PR，只是 GitHub 不会把这件事记在 issue 的时间线上。
 
 ```bash
-python pr_check.py OWNER/REPO ISSUE_NUMBER     # 加 --json 给机器读
+python pr_check.py OWNER/REPO ISSUE_NUMBER     # 单条，加 --json 给机器读
+python pr_check.py OWNER/REPO --label "good first issue"   # 整个仓库体检
 ```
 
 判定四档，`可投` 返回 0，其余返回 1（方便写进脚本）：
@@ -355,16 +356,40 @@ python pr_check.py OWNER/REPO ISSUE_NUMBER     # 加 --json 给机器读
 
 1. **撞车**。比对所有 open PR 的标题和正文，找 `#123` / `/issues/123` 这种显式引用，
    以及标题里的共同实词。命中就报出 PR 号和作者。
-2. **这个仓库合不合外人**。翻最多 300 条已关 PR，看**最近一条来自新人的合并**有多久。
-   超过 120 天，或者一条都没有，标「三思」。
+2. **这个仓库合不合外人**。翻最多 300 条已关 PR，数里面有多少个**外部贡献者**
+   （`CONTRIBUTOR` / `NONE`，且不是你本人）被合并过。一个都没有标「三思」；
+   只有一两个标「很窄」；三个以上算「开着」。同时看最近一条新人合并距今多久。
 3. **维护者吃不吃批量提交**。同一个人在 24 小时里开 5 条以上、且全被关掉，
    把这批记录报出来。
 
-### 两个反直觉的地方
+### 一次看一个仓库
+
+单条判定的问题是你得先知道该查哪条。`--repo` 模式反过来：给它一个仓库，
+它把 PR 列表拉一次，然后在本地把所有候选 issue 判一遍——二十条和一条的请求数一样。
+
+```bash
+python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
+```
+
+输出把两个问题分开答，因为它们确实是两件事：
+
+```
+仓库：开着 —— 234 条已合 PR 里有 26 个外人
+候选：这轮没活 —— 1 条候选都被占了或撞车
+```
+
+这两行合起来才是完整答案。早先版本只给一个词，于是 `cyclonedx` 这种明明很欢迎外人的仓库，
+会因为唯一一条 good-first-issue 恰好被人占了而显示「别碰」——把「这批没活」说成了「这地方不收人」。
+
+### 三个反直觉的地方
 
 **`author_association: NONE` 不等于「陌生人」。** 一开始拿这个字段算「外人合并率」，
 `plotly/dash` 得出 45/45 的漂亮数字——因为 `T4rk1n` 是核心开发者但账号标 NONE。
-真正能用的只有 `FIRST_TIME_CONTRIBUTOR` 和 `FIRST_TIMER` 这两个具体值。
+
+**`FIRST_TIME_CONTRIBUTOR` 只在一个人第一次提 PR 时出现。** 同一个人第二次起就是
+`CONTRIBUTOR`。所以「最近 100 条已合 PR 里没有新人」这句话，对一个半年前收过外人、
+此后一直是同一个常客在提交的仓库同样成立——只看它会把开着的门读成关着的。
+现在两样都数：新人（最近一次）和外部贡献者（有几个不同的人）。
 
 **两词命中不是判决。** 最早版本只要标题有两个实词重合就判「别投」。
 `paraspell/xcm-tools#2733` 因此被判死，理由是和 PR `#2180` 共用 `swap`、`exchange`——
@@ -401,7 +426,7 @@ python pr_check.py OWNER/REPO ISSUE_NUMBER     # 加 --json 给机器读
 python -m unittest discover -s tests -v
 ```
 
-139 个用例（`bounty_scout` 105 + `pr_check` 与代理读取 35），全部离线，不依赖网络。
+147 个用例（`bounty_scout` 105 + `pr_check` 35 + 代理读取 7），全部离线，不依赖网络。
 
 ## License
 

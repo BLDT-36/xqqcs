@@ -141,6 +141,23 @@ def last_newcomer_days(merged, now=None):
     return best
 
 
+def outsiders_merged(merged, me=""):
+    """How many people other than me got merged while not being members.
+
+    `FIRST_TIME_CONTRIBUTOR` only exists on a person's first PR; after that the
+    same human shows up as `CONTRIBUTOR`.  So counting newcomers alone says
+    "nobody new ever got in" for a repo that in fact takes outside work all the
+    time.  This is the number that actually answers "is the door open".
+    """
+    seen = set()
+    for pr in merged:
+        assoc = pr.get("author_association") or ""
+        login = (pr.get("user") or {}).get("login") or ""
+        if assoc in ("CONTRIBUTOR", "NONE") and login and login != me:
+            seen.add(login)
+    return len(seen)
+
+
 def closed_batches(closed_unmerged, min_size=5, window_hours=24):
     """Bursts of PRs from one author that were all closed without merging.
 
@@ -167,7 +184,7 @@ def closed_batches(closed_unmerged, min_size=5, window_hours=24):
 
 
 def verdict(issue, collision_pr, why, newcomer_days, merged_sample, batches,
-            me="", strength="ref"):
+            me="", strength="ref", outsiders=0):
     """-> (level, [reasons]).  level is 别投 / 已提交 / 三思 / 可投."""
     reasons = []
 
@@ -202,12 +219,12 @@ def verdict(issue, collision_pr, why, newcomer_days, merged_sample, batches,
         level = "三思"
 
     if merged_sample >= 50:
-        if newcomer_days is None:
+        if newcomer_days is None and not outsiders:
             reasons.append(
-                "最近 %d 条已合 PR 里，没有一条来自新人 —— 这批合并记录里没见过外人"
-                % merged_sample)
+                "最近 %d 条已合 PR 里，既没有新人，也没有任何外部贡献者"
+                " —— 这批合并记录里没见过外人" % merged_sample)
             level = "三思"
-        elif newcomer_days > 120:
+        elif newcomer_days is not None and newcomer_days > 120:
             reasons.append("最近一条新人 PR 被合并是 %.0f 天前" % newcomer_days)
             level = "三思"
 
@@ -247,12 +264,167 @@ def paged(path, params, cap=300):
     return out[:cap]
 
 
+def opt_value(argv, name):
+    """`--label x` and `--label=x` both work."""
+    for i, a in enumerate(argv):
+        if a == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def repo_survey(repo, label=None, limit=40):
+    """Judge every candidate issue in one repo, in one pass.
+
+    The PR lists are fetched once and every issue is judged against them
+    locally, so twenty issues cost no more requests than one.
+    """
+    open_prs = paged("/repos/%s/pulls" % repo,
+                     {"state": "open", "sort": "created", "direction": "desc"})
+    closed_prs = paged("/repos/%s/pulls" % repo,
+                       {"state": "closed", "sort": "updated", "direction": "desc"})
+    merged = [p for p in closed_prs if p.get("merged_at")]
+    rejected = [p for p in closed_prs if not p.get("merged_at")]
+    newcomer = last_newcomer_days(merged)
+    batches = closed_batches(rejected)
+    me = whoami()
+    outsiders = outsiders_merged(merged, me)
+
+    params = {"state": "open", "sort": "created", "direction": "desc"}
+    if label:
+        params["labels"] = label
+    # the issues endpoint returns pull requests too; they are not candidates
+    issues = [i for i in paged("/repos/%s/issues" % repo, params, cap=limit * 3)
+              if "pull_request" not in i][:limit]
+
+    rows = []
+    for issue in issues:
+        hit, why, strength = collision(open_prs, issue["number"],
+                                       issue.get("title") or "")
+        level, reasons = verdict(issue, hit, why, newcomer, len(merged), batches,
+                                 me=me, strength=strength, outsiders=outsiders)
+        rows.append({
+            "number": issue["number"],
+            "title": issue.get("title"),
+            "level": level,
+            "reasons": reasons,
+            "age_days": round(days_since(parse_iso(issue.get("created_at"))) or 0, 1),
+        })
+
+    free = [r for r in rows if r["level"] == "可投"]
+
+    # Two separate questions.  "Does this repo take outside work at all" is a
+    # property of the repo; "is anything here free to pick up" is a property of
+    # this batch of issues.  Answering them with one word makes a welcoming
+    # repo look closed the moment its good-first-issues happen to be taken.
+    if len(merged) >= 50 and not outsiders:
+        door = "关着"
+        why_door = "抽样里 %d 条已合 PR 没有一个外人" % len(merged)
+    elif len(merged) >= 50 and outsiders <= 2:
+        door = "很窄"
+        why_door = "%d 条已合 PR 里只有 %d 个外人" % (len(merged), outsiders)
+    elif len(merged) >= 50:
+        door = "开着"
+        why_door = "%d 条已合 PR 里有 %d 个外人" % (len(merged), outsiders)
+    else:
+        door = "不知道"
+        why_door = "已合 PR 样本只有 %d 条，不够判断" % len(merged)
+
+    if not rows:
+        call = "没有候选"
+        why_call = "没取到这个标签下的 issue"
+    elif free:
+        call = "可以动手"
+        why_call = "%d 条候选里有 %d 条没查出事" % (len(rows), len(free))
+    elif door == "关着":
+        call = "别碰"
+        why_call = "没有干净候选，而且这个仓库不收外人"
+    else:
+        call = "这轮没活"
+        why_call = "%d 条候选都被占了或撞车" % len(rows)
+
+    return {
+        "repo": repo,
+        "label": label,
+        "call": call,
+        "why_call": why_call,
+        "door": door,
+        "why_door": why_door,
+        "open_prs": len(open_prs),
+        "closed_sampled": len(closed_prs),
+        "merged_sampled": len(merged),
+        "assoc_merged": assoc_counts(merged),
+        "newcomer_days": newcomer,
+        "outsiders_merged": outsiders,
+        "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
+        "candidates": len(rows),
+        "issues": rows,
+        "free": free,
+    }
+
+
+def render_survey(d):
+    print()
+    print("%s 体检%s" % (d["repo"], ("  [label: %s]" % d["label"]) if d["label"] else ""))
+    print("=" * 78)
+    print("仓库：%s —— %s" % (d["door"], d["why_door"]))
+    print("候选：%s —— %s" % (d["call"], d["why_call"]))
+    print()
+    print("合并记录：开着 PR %d 条 / 抽样关掉 %d 条（合了 %d 条）"
+          % (d["open_prs"], d["closed_sampled"], d["merged_sampled"]))
+    if d["assoc_merged"]:
+        print("  已合 PR 的作者身份：%s" % ", ".join(
+            "%s=%d" % kv for kv in sorted(d["assoc_merged"].items(),
+                                          key=lambda kv: -kv[1])))
+    if d["newcomer_days"] is None:
+        print("  最近一条新人 PR 被合并：抽样里没有")
+    else:
+        print("  最近一条新人 PR 被合并：%.0f 天前" % d["newcomer_days"])
+    print("  外部贡献者（不含你）被合并过的：%d 人" % d["outsiders_merged"])
+    if d["batches"]:
+        print("  批量被整批关掉的人：%d 个" % len(d["batches"]))
+    if d["closed_sampled"] >= 300:
+        print("  ⚠ 抽样到 300 条就停了，真实 PR 数更多 —— 上面这些数都是下界")
+    print()
+    if d["free"]:
+        print("可以动手的（%d 条）：" % len(d["free"]))
+        for r in d["free"]:
+            print("  #%-6d %-52s 挂了 %.0f 天"
+                  % (r["number"], (r["title"] or "")[:52], r["age_days"]))
+    else:
+        print("没有一条能动手。")
+        if d["issues"]:
+            print()
+            print("被拦下的（前 8 条）：")
+            for r in d["issues"][:8]:
+                head = r["reasons"][0] if r["reasons"] else ""
+                print("  #%-6d [%s] %s" % (r["number"], r["level"], head[:58]))
+    print()
+
+
 def main(argv):
-    args = [a for a in argv if not a.startswith("-")]
     as_json = "--json" in argv
+    label = opt_value(argv, "--label")
+    limit_v = opt_value(argv, "--limit")
+    skip = {v for v in (label, limit_v) if v}
+    args = [a for a in argv
+            if not a.startswith("-") and a not in skip]
+
+    # one argument with a slash = survey the whole repo
+    if len(args) == 1 and "/" in args[0]:
+        d = repo_survey(args[0], label, int(limit_v or 40))
+        if as_json:
+            print(json.dumps(d, ensure_ascii=False, indent=2))
+        else:
+            render_survey(d)
+        return 0 if d["call"] == "可投" else 1
+
     if len(args) != 2 or "/" not in args[0]:
         print("usage: python pr_check.py OWNER/REPO ISSUE_NUMBER [--json]",
               file=sys.stderr)
+        print("       python pr_check.py OWNER/REPO [--label 'good first issue']"
+              " [--limit 40] [--json]", file=sys.stderr)
         return 2
 
     repo, number = args[0], int(args[1])
@@ -271,8 +443,10 @@ def main(argv):
     hit, why, strength = collision(open_prs, number, issue.get("title") or "")
     newcomer = last_newcomer_days(merged)
     batches = closed_batches(rejected)
+    me = whoami()
+    outsiders = outsiders_merged(merged, me)
     level, reasons = verdict(issue, hit, why, newcomer, len(merged), batches,
-                             me=whoami(), strength=strength)
+                             me=me, strength=strength, outsiders=outsiders)
 
     data = {
         "repo": repo,
@@ -285,6 +459,7 @@ def main(argv):
         "merged_sampled": len(merged),
         "assoc_merged": assoc_counts(merged),
         "newcomer_days": newcomer,
+        "outsiders_merged": outsiders,
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
         "collision": ({"number": hit.get("number"), "why": why,
                        "strength": strength,

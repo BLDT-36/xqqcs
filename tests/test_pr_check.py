@@ -197,5 +197,54 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("没查到撞车", why[0])
 
 
+class TestOutsiders(unittest.TestCase):
+    """The number that says whether the door is open at all.
+
+    `FIRST_TIME_CONTRIBUTOR` only exists on a person's first PR.  A repo that
+    took someone in six months ago shows zero newcomers and forty contributors,
+    so counting newcomers alone calls it closed.
+    """
+
+    def test_counts_contributors(self):
+        merged = [pr(1, assoc="CONTRIBUTOR", author="alice", merged="2026-11-20T00:00:00Z")]
+        self.assertEqual(1, pc.outsiders_merged(merged))
+
+    def test_members_are_not_outsiders(self):
+        merged = [pr(1, assoc="MEMBER", author="alice", merged="2026-11-20T00:00:00Z"),
+                  pr(2, assoc="OWNER", author="bob", merged="2026-11-20T00:00:00Z"),
+                  pr(3, assoc="COLLABORATOR", author="carol", merged="2026-11-20T00:00:00Z")]
+        self.assertEqual(0, pc.outsiders_merged(merged))
+
+    def test_counts_none_as_outsider(self):
+        merged = [pr(1, assoc="NONE", author="stranger", merged="2026-11-20T00:00:00Z")]
+        self.assertEqual(1, pc.outsiders_merged(merged))
+
+    def test_me_is_not_an_outsider(self):
+        merged = [pr(1, assoc="CONTRIBUTOR", author="me", merged="2026-11-20T00:00:00Z"),
+                  pr(2, assoc="CONTRIBUTOR", author="alice", merged="2026-11-20T00:00:00Z")]
+        self.assertEqual(1, pc.outsiders_merged(merged, me="me"))
+
+    def test_one_person_counts_once(self):
+        merged = [pr(i, assoc="CONTRIBUTOR", author="alice",
+                     merged="2026-11-%02dT00:00:00Z" % (10 + i)) for i in range(1, 6)]
+        self.assertEqual(1, pc.outsiders_merged(merged))
+
+
+class TestDoorVerdict(unittest.TestCase):
+    def test_no_outsiders_and_no_newcomers_is_a_stop(self):
+        level, why = pc.verdict(issue(), None, "", None, 200, [], outsiders=0)
+        self.assertEqual("三思", level)
+        self.assertTrue(any("没见过外人" in r for r in why))
+
+    def test_one_outsider_means_the_door_opened(self):
+        level, why = pc.verdict(issue(), None, "", None, 200, [], outsiders=1)
+        self.assertEqual("可投", level)
+        self.assertFalse(any("没见过外人" in r for r in why))
+
+    def test_thin_sample_is_not_judged(self):
+        level, why = pc.verdict(issue(), None, "", None, 3, [], outsiders=0)
+        self.assertEqual("可投", level)
+
+
 if __name__ == "__main__":
     unittest.main()
