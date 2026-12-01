@@ -433,7 +433,7 @@ python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
 python -m unittest discover -s tests -v
 ```
 
-159 个用例（`bounty_scout` 105 + `pr_check` 47 + 代理读取 7），全部离线，不依赖网络。
+171 个用例（`bounty_scout` 105 + `pr_check` 59 + 代理读取 7），全部离线，不依赖网络。
 
 ## License
 
