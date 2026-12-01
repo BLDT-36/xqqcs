@@ -1,3 +1,0 @@
-[console_scripts]
-bounty-scout = bounty_scout:cli
-pr-check = pr_check:cli

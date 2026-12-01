@@ -15,3 +15,8 @@ Thumbs.db
 bounties.csv
 hyperlane-尽调.md
 _gh.py
+
+# build artifacts
+dist/
+build/
+*.egg-info/
