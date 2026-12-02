@@ -366,6 +366,11 @@ python pr_check.py OWNER/REPO --label "good first issue"   # 整个仓库体检
    （CycloneDX #1068 在 16 天前、traceml #440 在 85 天前、MisakaNet、stratum #64），
    所以现在读整条评论线程，只认第一人称的接手意愿，不认「我也遇到了」。
 
+还有一条不看 issue、看你自己：**你在这个仓库已经开着几条 PR**。三条起就会说一句，
+因为那不是"多做了几件好事"，是排队 —— stratum 的维护者一天关掉过别人 24 条 PR，
+理由原文「mass opening PRs isn't healthy」；open-devops-agent 干脆开了 #254，把非维护者
+的上限定在 3。阈值定在 3 而不是 2，是因为第二条 PR 是正常的，提前一天唠叨等于噪音。
+
 ### 一次看一个仓库
 
 单条判定的问题是你得先知道该查哪条。`--repo` 模式反过来：给它一个仓库，
@@ -446,7 +451,7 @@ GitHub 的通知模型：认领这件事**没有系统字段**，只有一句人
 python -m unittest discover -s tests -v
 ```
 
-184 个用例（`bounty_scout` 111 + `pr_check` 73），全部离线，不依赖网络。
+193 个用例（`bounty_scout` 111 + `pr_check` 82），全部离线，不依赖网络。
 
 ## License
 

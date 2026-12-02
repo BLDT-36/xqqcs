@@ -382,6 +382,40 @@ def soften_templated(level, reasons, repeats):
     return level, reasons
 
 
+# How many open PRs of your own is too many in one repo. Two is a
+# coincidence, three is a queue: stratum's maintainer closed someone's 24 PRs
+# in one day with "mass opening PRs isn't healthy", and open-devops-agent
+# opened #254 to cap non-maintainers at three for the same reason. That cap is
+# where this starts asking - not a day earlier, or it would nag on the second
+# honest PR.
+OWN_PR_LIMIT = 3
+
+
+def own_prs(open_prs, me):
+    """How many of those open PRs are yours."""
+    if not me:
+        return 0
+    return sum(1 for pr in open_prs or [] if (pr.get("user") or {}).get("login") == me)
+
+
+def warn_own_queue(level, reasons, mine, open_prs):
+    """Flag a repo where you are already the queue.
+
+    Not a verdict on whether the code is good - it is a fact about how the
+    work will be read. Seven open PRs across three repos looks like a sweep
+    even when every one of them is a separate afternoon.
+    """
+    if mine < OWN_PR_LIMIT:
+        return level, reasons
+    reasons = reasons + [
+        "你自己在这个仓库还开着 %d 条 PR（open 共 %d 条）—— 再开一条就成批量了"
+        % (mine, len(open_prs or []))
+    ]
+    if level == "可投":
+        level = "三思"
+    return level, reasons
+
+
 def repo_survey(repo, label=None, limit=40):
     """Judge every candidate issue in one repo, in one pass.
 
@@ -407,6 +441,7 @@ def repo_survey(repo, label=None, limit=40):
               if "pull_request" not in i][:limit]
 
     templated = templated_titles(issues)
+    mine = own_prs(open_prs, me)
 
     rows = []
     for issue in issues:
@@ -416,6 +451,7 @@ def repo_survey(repo, label=None, limit=40):
                                  me=me, strength=strength, outsiders=outsiders)
         repeats = templated.get(issue["number"], 0)
         level, reasons = soften_templated(level, reasons, repeats)
+        level, reasons = warn_own_queue(level, reasons, mine, open_prs)
         # The thread is not fetched here: that would cost one request per
         # issue, and this mode's whole point is a fixed price. Say what was
         # not read rather than implying it was.
@@ -431,6 +467,7 @@ def repo_survey(repo, label=None, limit=40):
             "level": level,
             "reasons": reasons,
             "templated": repeats,
+            "own_prs": mine,
             "age_days": round(days_since(parse_iso(issue.get("created_at"))) or 0, 1),
         })
 
@@ -480,6 +517,7 @@ def repo_survey(repo, label=None, limit=40):
         "newcomer_days": newcomer,
         "outsiders_merged": outsiders,
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
+        "own_prs": mine,
         "candidates": len(rows),
         "templated": len(templated),
         "issues": rows,
@@ -507,6 +545,8 @@ def render_survey(d):
     print("  外部贡献者（不含你）被合并过的：%d 人" % d["outsiders_merged"])
     if d["batches"]:
         print("  批量被整批关掉的人：%d 个" % len(d["batches"]))
+    if d.get("own_prs"):
+        print("  你自己在这个仓库开着 %d 条 PR" % d["own_prs"])
     if d["templated"]:
         print("  ⚠ 有 %d 条标题是同一个模板套出来的 —— 那不是 %d 个任务，是一个生成器"
               % (d["templated"], d["templated"]))
@@ -581,6 +621,8 @@ def main(argv):
     level, reasons = verdict(issue, hit, why, newcomer, len(merged), batches,
                              me=me, strength=strength, outsiders=outsiders,
                              claim=found[0] if found else None)
+    mine = own_prs(open_prs, me)
+    level, reasons = warn_own_queue(level, reasons, mine, open_prs)
 
     data = {
         "repo": repo,
@@ -597,6 +639,7 @@ def main(argv):
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
         "claims": [{"login": l, "at": t.isoformat() if t else None, "excerpt": e}
                    for l, t, e in found],
+        "own_prs": mine,
         "collision": ({"number": hit.get("number"), "why": why,
                        "strength": strength,
                        "author": (hit.get("user") or {}).get("login")}
@@ -626,6 +669,8 @@ def main(argv):
         print("  批量被关的记录：%d 个人" % len(batches))
     if found:
         print("  评论里的认领：%d 条（issue 上不显示）" % len(found))
+    if mine:
+        print("  你自己在这个仓库开着 %d 条 PR" % mine)
     print()
     return 0 if level == "可投" else 1
 

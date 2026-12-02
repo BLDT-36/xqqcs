@@ -251,6 +251,38 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestOwnQueue(unittest.TestCase):
+    """You are allowed to be the queue; the tool should say so out loud.
+
+    Seven open PRs across three repos reads as a sweep even when each one was
+    a separate afternoon, so the count is a fact about how the work lands.
+    """
+
+    def test_no_login_means_no_count(self):
+        self.assertEqual(0, pc.own_prs([pr(1)], ""))
+
+    def test_only_mine_are_counted(self):
+        rows = [pr(1, author="BLDT-36"), pr(2, author="someone"), pr(3, author="BLDT-36")]
+        self.assertEqual(2, pc.own_prs(rows, "BLDT-36"))
+
+    def test_two_is_still_fine(self):
+        level, reasons = pc.warn_own_queue("可投", [], 2, [pr(1), pr(2)])
+        self.assertEqual("可投", level)
+        self.assertEqual([], reasons)
+
+    def test_three_gets_a_word(self):
+        level, reasons = pc.warn_own_queue("可投", [], 3, [pr(n) for n in range(5)])
+        self.assertEqual("三思", level)
+        self.assertTrue(any("3 条 PR" in r for r in reasons), reasons)
+        self.assertTrue(any("open 共 5 条" in r for r in reasons), reasons)
+
+    def test_a_verdict_that_was_already_no_is_not_softened(self):
+        # saying "and also you have three open" on a dead issue is clutter
+        level, reasons = pc.warn_own_queue("别投", ["关掉了"], 4, [pr(1)])
+        self.assertEqual("别投", level)
+        self.assertTrue(any("4 条 PR" in r for r in reasons), reasons)
+
+
 class TestClaims(unittest.TestCase):
     """A claim lives in the comments; the issue itself looks unclaimed.
 
