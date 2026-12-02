@@ -577,7 +577,8 @@ def main(argv):
     as_json = "--json" in argv
     label = opt_value(argv, "--label")
     limit_v = opt_value(argv, "--limit")
-    skip = {v for v in (label, limit_v) if v}
+    as_title = opt_value(argv, "--as-title")
+    skip = {v for v in (label, limit_v, as_title) if v}
     args = [a for a in argv
             if not a.startswith("-") and a not in skip]
 
@@ -591,7 +592,9 @@ def main(argv):
         return 0 if d["call"] == "可投" else 1
 
     if len(args) != 2 or "/" not in args[0]:
-        print("usage: pr-check OWNER/REPO ISSUE_NUMBER [--json]", file=sys.stderr)
+        print("usage: pr-check OWNER/REPO ISSUE_NUMBER"
+              " [--as-title 'the title you are about to use'] [--json]",
+              file=sys.stderr)
         print("       pr-check OWNER/REPO [--label 'good first issue']"
               " [--limit 40] [--json]", file=sys.stderr)
         print("       (from a checkout: python pr_check.py ...)", file=sys.stderr)
@@ -612,7 +615,12 @@ def main(argv):
     merged = [p for p in closed_prs if p.get("merged_at")]
     rejected = [p for p in closed_prs if not p.get("merged_at")]
 
-    hit, why, strength = collision(open_prs, number, issue.get("title") or "")
+    # Re-check with the title you are about to use. An issue title says what
+    # is broken; a PR title says how it is fixed, and that is what competes
+    # with the other open PRs. traceml #703 merged sixteen minutes before my
+    # #704 with a title sharing three words - both honest, one wasted.
+    subject = as_title or (issue.get("title") or "")
+    hit, why, strength = collision(open_prs, number, subject)
     newcomer = last_newcomer_days(merged)
     batches = closed_batches(rejected)
     me = whoami()
@@ -639,6 +647,7 @@ def main(argv):
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
         "claims": [{"login": l, "at": t.isoformat() if t else None, "excerpt": e}
                    for l, t, e in found],
+        "subject": subject,
         "own_prs": mine,
         "collision": ({"number": hit.get("number"), "why": why,
                        "strength": strength,
@@ -669,6 +678,8 @@ def main(argv):
         print("  批量被关的记录：%d 个人" % len(batches))
     if found:
         print("  评论里的认领：%d 条（issue 上不显示）" % len(found))
+    if as_title:
+        print("  碰撞检测用的是你打算用的标题：「%s」" % as_title[:60])
     if mine:
         print("  你自己在这个仓库开着 %d 条 PR" % mine)
     print()

@@ -2,6 +2,7 @@
 import datetime as dt
 import os
 import sys
+import io
 import unittest
 from unittest import mock
 
@@ -391,3 +392,62 @@ class TestPaged(unittest.TestCase):
         got, calls = self._run([{"total_count": 0, "items": []}])
         self.assertEqual(got, [])
         self.assertEqual(calls, [1])
+
+class TestAsTitle(unittest.TestCase):
+    """The last check before opening a PR uses the title you will actually use.
+
+    traceml #703 was opened sixteen minutes before my #704 and merged first.
+    It did say "Fixes #701", so re-running the plain check would have caught
+    it; --as-title covers the other half: a rival that never names the issue,
+    which the reference check and the issue title both miss.
+    """
+
+    def run_main(self, argv):
+        def fake_get(path, params=None):
+            if path.endswith("/comments"):
+                return []
+            return {"number": 701, "state": "open", "assignees": [], "comments": 0,
+                    "title": "compare: A and B columns round small memory values to the same 0.1 GiB"}
+
+        rival = {"number": 703, "merged_at": None, "created_at": "2026-12-02T05:59:48Z",
+                 "title": "Scale sub-GiB Process RSS and System RAM values in compare text",
+                 "user": {"login": "musbabaff"}, "author_association": "NONE"}
+
+        def fake_paged(path, params, cap=300):
+            return [rival] if params.get("state") == "open" else []
+
+        buf = io.StringIO()
+        with mock.patch.object(pc.bs, "api_get", fake_get), \
+                mock.patch.object(pc, "paged", fake_paged), \
+                mock.patch.object(pc, "whoami", lambda: "me"), \
+                mock.patch("sys.stdout", buf):
+            code = pc.main(argv)
+        return code, buf.getvalue()
+
+    def test_the_issue_title_finds_nothing(self):
+        code, out = self.run_main(["owner/repo", "701"])
+
+        self.assertEqual(0, code)
+        self.assertIn("可投", out)
+
+    def test_the_title_you_will_use_finds_the_rival(self):
+        code, out = self.run_main(["owner/repo", "701", "--as-title",
+                                   "Scale compare columns to a unit that fits"])
+
+        self.assertEqual(1, code)
+        self.assertIn("703", out)
+        self.assertIn("碰撞检测用的是", out)
+
+    def test_json_reports_which_title_was_compared(self):
+        code, out = self.run_main(["owner/repo", "701", "--as-title",
+                                   "Scale compare columns to a unit that fits", "--json"])
+
+        self.assertEqual(1, code)
+        self.assertIn("Scale compare columns to a unit that fits", out)
+
+    def test_the_flag_does_not_leak_into_the_positional_arguments(self):
+        # "--as-title value" must not be read as the issue number
+        code, out = self.run_main(["owner/repo", "701", "--as-title", "some title"])
+
+        self.assertIn("701", out)
+        self.assertNotIn("some", out.split("用的标题")[0])

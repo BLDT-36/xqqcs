@@ -371,6 +371,17 @@ python pr_check.py OWNER/REPO --label "good first issue"   # 整个仓库体检
 理由原文「mass opening PRs isn't healthy」；open-devops-agent 干脆开了 #254，把非维护者
 的上限定在 3。阈值定在 3 而不是 2，是因为第二条 PR 是正常的，提前一天唠叨等于噪音。
 
+开 PR 之前再跑一次，这次用你打算用的标题：
+
+```bash
+python pr_check.py traceopt-ai/traceml 701 --as-title "Scale compare columns to a unit that fits"
+```
+
+issue 标题说的是「哪里坏了」，PR 标题说的是「我怎么修的」——后者才和别人的 PR 标题同构。
+traceml #703 比我早十六分钟开、先被合进去；它的正文写了 `Fixes #701`，所以**连普通的
+重跑都能拦下来**，这一点得说清楚。`--as-title` 补的是另一半：**对方的 PR 通篇不提
+issue 号**——那种情况显式引用查不到、issue 标题也比对不上，只有标题对标题能撞出来。
+
 ### 一次看一个仓库
 
 单条判定的问题是你得先知道该查哪条。`--repo` 模式反过来：给它一个仓库，
@@ -451,7 +462,7 @@ GitHub 的通知模型：认领这件事**没有系统字段**，只有一句人
 python -m unittest discover -s tests -v
 ```
 
-193 个用例（`bounty_scout` 111 + `pr_check` 82），全部离线，不依赖网络。
+197 个用例（`bounty_scout` 111 + `pr_check` 86），全部离线，不依赖网络。
 
 ## License
 
