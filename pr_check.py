@@ -416,6 +416,15 @@ def repo_survey(repo, label=None, limit=40):
                                  me=me, strength=strength, outsiders=outsiders)
         repeats = templated.get(issue["number"], 0)
         level, reasons = soften_templated(level, reasons, repeats)
+        # The thread is not fetched here: that would cost one request per
+        # issue, and this mode's whole point is a fixed price. Say what was
+        # not read rather than implying it was.
+        if level == "可投" and (issue.get("comments") or 0) > 0:
+            reasons = reasons + [
+                "有 %d 条评论没读 —— "
+                "认领通常只写在评论里，"
+                "动手前扫一眼" % issue["comments"]
+            ]
         rows.append({
             "number": issue["number"],
             "title": issue.get("title"),
@@ -509,6 +518,10 @@ def render_survey(d):
         for r in d["free"]:
             print("  #%-6d %-52s 挂了 %.0f 天"
                   % (r["number"], (r["title"] or "")[:52], r["age_days"]))
+            # the free line is the one place a caveat has to appear, or the
+            # note this mode adds about unread threads never gets seen
+            for extra in r["reasons"][1:]:
+                print("        %s" % extra[:70])
     else:
         print("没有一条能动手。")
         if d["issues"]:

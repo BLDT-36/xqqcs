@@ -6,6 +6,7 @@ in the wiring would quietly turn a welcoming repo into "don't bother".  The
 network is replaced with a canned response; everything else runs for real.
 """
 
+import io
 import unittest
 from unittest import mock
 
@@ -26,7 +27,7 @@ def pr(number, title, login="someone", assoc="CONTRIBUTOR", merged=True, days_ag
     }
 
 
-def issue(number, title, labels=("good first issue",), assignees=()):
+def issue(number, title, labels=("good first issue",), assignees=(), comments=0):
     return {
         "number": number,
         "title": title,
@@ -34,6 +35,7 @@ def issue(number, title, labels=("good first issue",), assignees=()):
         "created_at": "2026-11-20T00:00:00+00:00",
         "labels": [{"name": name} for name in labels],
         "assignees": [{"login": who} for who in assignees],
+        "comments": comments,
     }
 
 
@@ -162,3 +164,36 @@ class TestReport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestUnreadComments(unittest.TestCase):
+    """This mode does not read threads, so it should not read as if it had."""
+
+    def test_a_free_issue_with_comments_says_they_were_not_read(self):
+        result = survey(crowd(60), issues=[issue(7, "a small fix", comments=4)])
+
+        row = result["issues"][0]
+        self.assertEqual("可投", row["level"])
+        self.assertTrue(any("没读" in r for r in row["reasons"]), row["reasons"])
+
+    def test_a_quiet_issue_gets_no_such_note(self):
+        result = survey(crowd(60), issues=[issue(8, "another small fix", comments=0)])
+
+        row = result["issues"][0]
+        self.assertFalse(any("没读" in r for r in row["reasons"]), row["reasons"])
+
+    def test_an_issue_that_already_failed_is_not_told_about_comments(self):
+        # it is already a no; noise about unread threads would be clutter
+        result = survey(crowd(60), issues=[issue(9, "taken", assignees=("who",), comments=6)])
+
+        row = result["issues"][0]
+        self.assertEqual("三思", row["level"])
+        self.assertFalse(any("没读" in r for r in row["reasons"]), row["reasons"])
+
+    def test_the_note_reaches_the_printed_report(self):
+        # a caveat that only exists in --json is a caveat nobody reads
+        result = survey(crowd(60), issues=[issue(11, "a small fix", comments=3)])
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            pc.render_survey(result)
+
+        self.assertIn("条评论没读", buf.getvalue())
