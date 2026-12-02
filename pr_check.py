@@ -286,10 +286,18 @@ def whoami():
 
 
 def paged(path, params, cap=300):
-    """Collect up to `cap` items, 100 per request."""
+    """Collect up to `cap` items, 100 per request.
+
+    Search answers with `{"total_count": n, "items": [...]}` while the list
+    endpoints answer with a bare array. Both shapes are accepted, because a
+    search query that met only the list shape came back as silence: the caller
+    read an empty result, not an error, and reported "nothing found".
+    """
     out, page = [], 1
     while len(out) < cap:
         batch = bs.api_get(path, dict(params, per_page=100, page=page))
+        if isinstance(batch, dict):
+            batch = batch.get("items") or []
         if not isinstance(batch, list) or not batch:
             break
         out.extend(batch)

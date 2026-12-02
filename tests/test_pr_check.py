@@ -3,6 +3,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
@@ -248,3 +249,51 @@ class TestDoorVerdict(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPaged(unittest.TestCase):
+    """Search answers with {"items": [...]}; the list endpoints answer with an array.
+
+    A search query that only met the list shape came back as silence - the
+    caller read an empty result, not an error (#paged).
+    """
+
+    def _run(self, responses, cap=300):
+        calls = []
+
+        def fake(path, params):
+            calls.append(params.get("page"))
+            # A page past the supplied ones is a real end of results, not a replay.
+            if len(calls) > len(responses):
+                return [] if not isinstance(responses[-1], dict) else {"total_count": 0, "items": []}
+            return responses[len(calls) - 1]
+
+        with mock.patch.object(pc.bs, "api_get", fake):
+            got = pc.paged("/search/issues", {"q": "x"}, cap=cap)
+        return got, calls
+
+    def test_search_items_are_collected(self):
+        items = [{"number": n} for n in range(1, 4)]
+        got, _ = self._run([{"total_count": 3, "items": items}])
+        self.assertEqual(got, items)
+
+    def test_a_dict_without_items_is_silence_not_a_crash(self):
+        got, _ = self._run([{"total_count": 0}])
+        self.assertEqual(got, [])
+
+    def test_plain_arrays_still_work(self):
+        items = [{"number": n} for n in range(1, 101)]
+        got, _ = self._run([items])
+        self.assertEqual(len(got), 100)
+
+    def test_a_short_page_ends_the_walk(self):
+        page_one = [{"number": n} for n in range(1, 101)]
+        page_two = [{"number": n} for n in range(101, 104)]
+        got, calls = self._run([page_one, page_two])
+        self.assertEqual(len(got), 103)
+        self.assertEqual(calls, [1, 2])
+
+    def test_an_empty_first_page_asks_once(self):
+        got, calls = self._run([{"total_count": 0, "items": []}])
+        self.assertEqual(got, [])
+        self.assertEqual(calls, [1])
