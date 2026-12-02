@@ -218,8 +218,50 @@ def templated_titles(issues, min_seen=3):
     return out
 
 
+# First person plus an intent to do the work. Deliberately narrow: "I hit this
+# too" is not a claim, and scoring it as one would cry wolf on every busy
+# issue. Quoted lines are skipped, because answering a claim is not making one.
+_RE_CLAIM = re.compile(
+    r"\b(?:"
+    r"i(?:'ll| will| can| could| want to| would like to|'d like to"
+    r"| am going to|'m going to| am working on|'m working on)"
+    r"\s+(?:take|work on|handle|fix|do|give (?:this|it) a (?:go|shot)|pick (?:this|it) up)"
+    r"|can i (?:take|work on|handle|try)\b"
+    r"|assign(?:ing)? (?:this|it) to me\b"
+    r"|picking (?:this|it) up\b"
+    r"|(?:i'm|i am) on (?:this|it)\b"
+    r"|let me (?:take|handle) (?:this|it)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def claims(comments):
+    """Comments that say someone is taking this issue on.
+
+    -> [(login, created_at, excerpt)].  A claim leaves no trace on the issue
+    itself: the assignee list stays empty and the timeline shows nothing, so
+    the only way to see one is to open the thread. That is how four of them
+    were missed before this check existed.
+    """
+    out = []
+    for comment in comments or []:
+        body = comment.get("body") or ""
+        for line in body.splitlines():
+            if line.lstrip().startswith(">"):
+                continue
+            if _RE_CLAIM.search(line):
+                out.append((
+                    (comment.get("user") or {}).get("login") or "?",
+                    parse_iso(comment.get("created_at")),
+                    line.strip()[:90],
+                ))
+                break
+    return out
+
+
 def verdict(issue, collision_pr, why, newcomer_days, merged_sample, batches,
-            me="", strength="ref", outsiders=0):
+            me="", strength="ref", outsiders=0, claim=None):
     """-> (level, [reasons]).  level is 别投 / 已提交 / 三思 / 可投."""
     reasons = []
 
@@ -251,6 +293,17 @@ def verdict(issue, collision_pr, why, newcomer_days, merged_sample, batches,
     if issue.get("assignees"):
         who = "、".join(a.get("login", "?") for a in issue["assignees"][:3])
         reasons.append("已经被指派给 %s" % who)
+        level = "三思"
+
+    if claim:
+        who, when, excerpt = claim
+        age = "%.0f 天前" % days_since(when) if when else "时间不详"
+        if me and who == me:
+            reasons.append("你自己在评论里认领过（%s）—— 先确认是不是已经开了 PR" % age)
+            return "已提交", reasons
+        # Not a verdict on its own: the claimer may have gone away, which is
+        # exactly what #440 and #1068 looked like.
+        reasons.append("评论里 @%s 已经认领（%s）：%s" % (who, age, excerpt))
         level = "三思"
 
     if merged_sample >= 50:
@@ -497,6 +550,8 @@ def main(argv):
         print("%s#%d 是个 PR，不是 issue" % (repo, number), file=sys.stderr)
         return 2
 
+    comments = bs.api_get("/repos/%s/issues/%d/comments" % (repo, number),
+                          {"per_page": 100}) or []
     open_prs = paged("/repos/%s/pulls" % repo,
                      {"state": "open", "sort": "created", "direction": "desc"})
     closed_prs = paged("/repos/%s/pulls" % repo,
@@ -509,8 +564,10 @@ def main(argv):
     batches = closed_batches(rejected)
     me = whoami()
     outsiders = outsiders_merged(merged, me)
+    found = claims(comments)
     level, reasons = verdict(issue, hit, why, newcomer, len(merged), batches,
-                             me=me, strength=strength, outsiders=outsiders)
+                             me=me, strength=strength, outsiders=outsiders,
+                             claim=found[0] if found else None)
 
     data = {
         "repo": repo,
@@ -525,6 +582,8 @@ def main(argv):
         "newcomer_days": newcomer,
         "outsiders_merged": outsiders,
         "batches": [[l, c, t.isoformat()] for l, c, t in batches[:3]],
+        "claims": [{"login": l, "at": t.isoformat() if t else None, "excerpt": e}
+                   for l, t, e in found],
         "collision": ({"number": hit.get("number"), "why": why,
                        "strength": strength,
                        "author": (hit.get("user") or {}).get("login")}
@@ -552,6 +611,8 @@ def main(argv):
         print("  最近一条新人 PR 被合并：%.0f 天前" % newcomer)
     if batches:
         print("  批量被关的记录：%d 个人" % len(batches))
+    if found:
+        print("  评论里的认领：%d 条（issue 上不显示）" % len(found))
     print()
     return 0 if level == "可投" else 1
 

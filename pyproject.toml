@@ -1,6 +1,6 @@
 [project]
 name = "bounty-scout"
-version = "1.9.1"
+version = "1.9.2"
 description = "Score GitHub bounty issues, and check whether the issue you picked is already taken — verdict first, score second."
 readme = "README.md"
 requires-python = ">=3.8"

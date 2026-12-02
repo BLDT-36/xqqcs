@@ -251,6 +251,68 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestClaims(unittest.TestCase):
+    """A claim lives in the comments; the issue itself looks unclaimed.
+
+    Four of these were missed before this check existed: CycloneDX #1068,
+    MisakaNet, traceml #440 and stratum #64 all read as free because the
+    assignee list was empty and the timeline showed nothing.
+    """
+
+    @staticmethod
+    def comment(login, body, at="2026-11-20T10:00:00Z"):
+        return {"user": {"login": login}, "body": body, "created_at": at}
+
+    def test_first_person_intent_is_a_claim(self):
+        found = pc.claims([self.comment("giovannicozzolongo", "Hi, I can take this.")])
+        self.assertEqual(1, len(found))
+        self.assertEqual("giovannicozzolongo", found[0][0])
+
+    def test_the_usual_phrasings(self):
+        for body in ("I'll take this one",
+                     "I would like to work on this",
+                     "I'd like to work on this",
+                     "I will fix this",
+                     "Can I take this?",
+                     "Let me handle this",
+                     "picking this up",
+                     "assign this to me"):
+            with self.subTest(body=body):
+                self.assertEqual(1, len(pc.claims([self.comment("someone", body)])), body)
+
+    def test_hitting_the_same_bug_is_not_a_claim(self):
+        # "I hit this too" is a +1, not a reservation. Scoring it would cry
+        # wolf on every busy issue, and the verdict is read as "someone took it".
+        for body in ("I hit this too on Windows", "Same here", "+1", "I can confirm this"):
+            with self.subTest(body=body):
+                self.assertEqual([], pc.claims([self.comment("someone", body)]))
+
+    def test_a_quoted_line_is_not_a_claim(self):
+        found = pc.claims([self.comment(
+            "maintainer", "> I'll take this\n\nthe claim is stale, go ahead")])
+        self.assertEqual([], found)
+
+    def test_an_answer_below_a_quote_still_counts(self):
+        found = pc.claims([self.comment("someone", "> thanks\nI can take this one")])
+        self.assertEqual(1, len(found))
+
+    def test_a_claim_is_a_look_not_a_verdict(self):
+        # the claimer may have walked away: that is what #440 looked like
+        claim = ("giovannicozzolongo", pc.parse_iso("2026-11-20T10:00:00Z"), "I can take this")
+        level, why = pc.verdict(issue(), None, "", 5.0, 300, [], claim=claim)
+        self.assertEqual("三思", level)
+        self.assertTrue(any("认领" in r for r in why), why)
+
+    def test_my_own_claim_means_already_submitted(self):
+        claim = ("BLDT-36", pc.parse_iso("2026-12-02T14:00:00Z"), "I'll take this")
+        level, why = pc.verdict(issue(), None, "", 5.0, 300, [], me="BLDT-36", claim=claim)
+        self.assertEqual("已提交", level)
+
+    def test_a_claim_without_a_date_does_not_invent_one(self):
+        level, why = pc.verdict(issue(), None, "", 5.0, 300, [], claim=("x", None, "I'll take this"))
+        self.assertTrue(any("不详" in r for r in why), why)
+
+
 class TestPaged(unittest.TestCase):
     """Search answers with {"items": [...]}; the list endpoints answer with an array.
 

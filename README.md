@@ -352,7 +352,7 @@ python pr_check.py OWNER/REPO --label "good first issue"   # 整个仓库体检
 | `三思` | 有线索但不致命：被指派了、有标题相近的 PR、维护者批量关过 PR |
 | `可投` | 没查到撞车，也没查到「不合外人」或「批量即拒」的痕迹 |
 
-它看三件事：
+它看四件事（第四件得打开评论才看得见）：
 
 1. **撞车**。比对所有 open PR 的标题和正文，找 `#123` / `/issues/123` 这种显式引用，
    以及标题里的共同实词。命中就报出 PR 号和作者。
@@ -361,6 +361,10 @@ python pr_check.py OWNER/REPO --label "good first issue"   # 整个仓库体检
    只有一两个标「很窄」；三个以上算「开着」。同时看最近一条新人合并距今多久。
 3. **维护者吃不吃批量提交**。同一个人在 24 小时里开 5 条以上、且全被关掉，
    把这批记录报出来。
+4. **评论里有没有人认领**。这一条 issue 上完全不显示：没人指派、时间线空白、
+   判定「可投」——底下第四条评论写着「Hi, I can take this.」。踩过四次
+   （CycloneDX #1068 在 16 天前、traceml #440 在 85 天前、MisakaNet、stratum #64），
+   所以现在读整条评论线程，只认第一人称的接手意愿，不认「我也遇到了」。
 
 ### 一次看一个仓库
 
@@ -388,7 +392,16 @@ python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
 数字留在指纹里是故意的——「Upgrade Django 3 to 4」和「4 to 5」去掉数字就并成一条了，
 那种提醒没人敢信，不如不给。
 
-### 三个反直觉的地方
+### 四个反直觉的地方
+
+**「没人认领」和「没人写着要认领」不是一回事。** 指派列表空着、时间线里没有交叉引用、
+判定「可投」——然后打开评论，第四条写着「Hi, I can take this.」。这不是谁疏忽，是
+GitHub 的通知模型：认领这件事**没有系统字段**，只有一句人话。所以 `claims()` 读整条
+评论线程，只认第一人称的接手意愿（`I'll take` / `I can work on` / `assign this to me` …），
+引用块（`> …`）跳过——那是在回答别人的认领，不是在提自己的。「我也遇到了」也不算：
+把 +1 当成占位，会让判定在每条热闹的 issue 上喊狼来了。
+认领也不直接判死，只降到「三思」——认领的人可能已经走开了，`traceml#440` 那条挂了
+85 天，维护者反倒回来问「还要不要做」。
 
 **`author_association: NONE` 不等于「陌生人」。** 一开始拿这个字段算「外人合并率」，
 `plotly/dash` 得出 45/45 的漂亮数字——因为 `T4rk1n` 是核心开发者但账号标 NONE。
@@ -433,7 +446,7 @@ python pr_check.py CycloneDX/cyclonedx-python-lib --label "good first issue"
 python -m unittest discover -s tests -v
 ```
 
-171 个用例（`bounty_scout` 105 + `pr_check` 59 + 代理读取 7），全部离线，不依赖网络。
+184 个用例（`bounty_scout` 111 + `pr_check` 73），全部离线，不依赖网络。
 
 ## License
 
