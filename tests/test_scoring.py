@@ -737,5 +737,148 @@ class TestZeroReward(unittest.TestCase):
         self.assertIsNone(bs.RE_TESTISH.search("paraspell"))
 
 
+class TestSubDollarIsNotAWage(unittest.TestCase):
+    """$0.035 不是「小赏金」，是「没写赏金」的噪声版本。
+
+    实测 2026-12-05：PhanKhoa95/oss-bot-trap-benchmark 挂了五条
+    `Status: Remaining` 的活，正文 `Reward: $0.035`–`$0.05`。
+    仓库名直译就是「机器人陷阱基准测试」—— 它测的就是有没有 agent 去追这种数字。
+    旧算法 `max(amt, 20)` 把它们抬到 $20 档，统一 8.8 分，排进了前六名。
+    """
+
+    def _issue(self, title, body=""):
+        return {"title": title, "body": body, "labels": [], "comments": 0,
+                "created_at": "2026-11-29T00:00:00Z", "id": 1,
+                "html_url": "https://github.com/o/r/issues/1",
+                "repository_url": "https://api.github.com/repos/o/r"}
+
+    def _repo(self):
+        import datetime as _d
+        recent = (_d.datetime.now(_d.timezone.utc).replace(tzinfo=None)
+                  - _d.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"full_name": "o/r", "stargazers_count": 120,
+                "language": "Python", "archived": False, "pushed_at": recent}
+
+    # 不传 payout 会被判「未查」降一档（那是独立的一维：查没查过）。
+    # 这里要测的是「金额门槛」，所以给一份查过、而且真的付过钱的历史。
+    PAID = {"ok": True, "open": 0, "maint_completed": 3,
+            "maint_rejected": 0, "self_closed": 0, "last_paid_days": 10}
+
+    def test_four_cents_earns_no_money_score(self):
+        it = self._issue("[Wave 12] fix(x402): guard whitespace-only idempotencyKey",
+                         "Reward: $0.04 USDC\nStatus: Remaining")
+        m = bs.score_one(it, self._repo(), 0, payout=self.PAID)
+        self.assertEqual(m["payout"], 0.0)
+        self.assertTrue(any("不算工钱" in h for h in m["hits"]),
+                        f"应在标记里说明金额太小：{m['hits']}")
+
+    def test_sub_dollar_falls_out_of_the_money_tier(self):
+        # 分数打到 0 还不够：档次不改，它照样靠 tier=0 排在有真钱的前面
+        it = self._issue("[Wave 12] fix(x402): guard integer micro-USDC floor",
+                         "Reward: $0.035 USDC")
+        m = bs.score_one(it, self._repo(), 0, payout=self.PAID)
+        self.assertGreaterEqual(m["tier"], 1)
+
+    def test_twenty_dollars_is_unchanged(self):
+        # 回归护栏：$20 的起步档是 8.8 分，不能被顺手改坏
+        it = self._issue("[bounty] refund logic", "Reward: $20 USDC")
+        m = bs.score_one(it, self._repo(), 0, payout=self.PAID)
+        self.assertAlmostEqual(m["payout"], 8.8, places=1)
+        self.assertEqual(m["tier"], 0)
+
+
+class TestBoardMirrorPosts(unittest.TestCase):
+    """镜像看板帖：状态写在正文，GitHub 上永远 open。
+
+    实测 auscaster/frantic-board#615：$10、1309 星、2.6 天、1 条评论，
+    是我那轮扫描的第 1 名，也是唯一一条有真钱的活。
+    正文 `Slots: 1 (filled)` + `Status: delivered` —— 早就交付了。
+    """
+
+    def _issue(self, title, body=""):
+        return {"title": title, "body": body, "labels": [], "comments": 0,
+                "created_at": "2026-11-29T00:00:00Z", "id": 1,
+                "html_url": "https://github.com/o/r/issues/615",
+                "repository_url": "https://api.github.com/repos/o/r"}
+
+    def _repo(self):
+        import datetime as _d
+        recent = (_d.datetime.now(_d.timezone.utc).replace(tzinfo=None)
+                  - _d.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"full_name": "o/r", "stargazers_count": 1309,
+                "language": "JavaScript", "archived": False, "pushed_at": recent}
+
+    PAID = {"ok": True, "open": 0, "maint_completed": 3,
+            "maint_rejected": 0, "self_closed": 0, "last_paid_days": 10}
+
+    DELIVERED = (
+        "Frantic bounty #154\n\nIndependent audit of a fast CSV parser\n\n"
+        "Worker price: $10\nSlots: 1 (filled)\nStatus: delivered\n"
+        "Claim: https://gofrantic.com/bounties/154\n"
+        "Funding receipt: https://gofrantic.com/r/307cd84f\n"
+    )
+
+    def test_a_delivered_mirror_is_not_available(self):
+        m = bs.score_one(self._issue("Frantic bounty #154: audit", self.DELIVERED),
+                         self._repo(), 0, payout=self.PAID)
+        self.assertEqual(m["verdict"], "SUSPECT")
+        self.assertTrue(any("名额已满" in h or "已交付" in h for h in m["hits"]),
+                        f"应标记已交付：{m['hits']}")
+
+    def test_a_delivered_mirror_is_pushed_out_of_the_front(self):
+        m = bs.score_one(self._issue("Frantic bounty #154: audit", self.DELIVERED),
+                         self._repo(), 0, payout=self.PAID)
+        self.assertGreaterEqual(m["tier"], 2)
+
+    def test_a_mirror_with_open_slots_stays_available(self):
+        body = ("Worker price: $40\nSlots: 2 (open)\nStatus: remaining\n"
+                "Claim: https://gofrantic.com/bounties/9\n")
+        m = bs.score_one(self._issue("Frantic bounty #9: audit", body), self._repo(), 0,
+                         payout=self.PAID)
+        self.assertFalse(any("名额已满" in h or "已交付" in h for h in m["hits"]),
+                         f"还开着的镜像帖不应被标记：{m['hits']}")
+        # $40 落在对数曲线上是 12.5 分（$20 才是 8.8），这里只要求「钱还在」且没被降档
+        self.assertGreater(m["payout"], 8.8)
+        self.assertEqual(m["tier"], 0)
+
+    def test_a_stray_status_line_is_ignored(self):
+        # 没有看板标记的正文里出现 Status: closed，是普通描述，不是派活状态
+        body = ("We found this while closing the old tracker.\n\n"
+                "Status: closed\n\nNothing to do here any more.")
+        m = bs.score_one(self._issue("Old tracker cleanup", body), self._repo(), 0,
+                         payout=self.PAID)
+        self.assertFalse(any("已交付" in h or "名额已满" in h for h in m["hits"]),
+                         f"普通正文不应被判成镜像帖：{m['hits']}")
+
+
+class TestTokenBountyNeverKeepsTheMoneyTier(unittest.TestCase):
+    """代币赏金：金额清零之后，档次不能还停在「有真钱」那一档。
+
+    实测 EquinoxCore-Foundation/equinox-core#3（2026-12-05 扫描）：
+    `score_one` 先按 `[BOUNTY: 2,500 EQX]` 认出 20 美元（对不上号但确实是数字），
+    进而给了 tier=0；`post_process` 随后把 amount 清零标成「代币/需核实」，
+    却没有把 tier 退回去 —— 于是 CSV 里出现「金额 0、第一档」这种自相矛盾的行。
+    """
+
+    def _row(self, title, tier, amount):
+        return {"title": title, "repo": "o/r", "number": "1", "url": "",
+                "meta": {"title": title, "verdict": "REAL", "score": 40.0,
+                         "tier": tier, "amount": amount, "payable": "现金",
+                         "hits": []}}
+
+    def test_a_token_bounty_leaves_the_money_tier(self):
+        rows = [self._row("[BOUNTY: 2,500 EQX] Connect AMM DEX", 0, 20.0)]
+        bs.post_process(rows)
+        self.assertEqual(rows[0]["meta"]["amount"], 0)
+        self.assertGreaterEqual(rows[0]["meta"]["tier"], 1,
+                                "代币赏金不能留在「有真钱」那一档")
+
+    def test_a_cash_bounty_keeps_its_tier(self):
+        rows = [self._row("[bounty] $250 for the parser fix", 0, 250.0)]
+        bs.post_process(rows)
+        self.assertEqual(rows[0]["meta"]["tier"], 0)
+        self.assertEqual(rows[0]["meta"]["amount"], 250.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -709,11 +709,25 @@ AMOUNT_PATTERNS = [
 # 两个都被当成了赏金，一条 $45 亿、一条 $25 万。
 # 所以正文里的金额必须挨着「这是报酬」的词才认。
 PAY_WORDS = re.compile(
-    r"bounty|reward|payout|prize|grant|compensat|stipend|we pay|paid|支付|赏金|报酬",
+    # `worker price` 是镜像看板帖的固定写法（gofrantic 往 GitHub 镜像时就是这一句），
+    # 不加的话正文只有 "Worker price: $40" 的帖子会被当成「没写金额」。
+    r"worker\s*price|bounty|reward|payout|prize|grant|compensat|stipend|we pay|paid|支付|赏金|报酬",
     re.I,
 )
 PAY_WINDOW = 90          # 关键词要在金额前后这么多字符内
 MAX_SANE_BOUNTY = 50000  # 单条赏金的上限：没有真实项目挂得比这还高
+
+# 低于这个数就不是「小赏金」，是「没写赏金」的噪声版本。
+#
+# 撞上这个的是一条真实数据：PhanKhoa95/oss-bot-trap-benchmark 挂了五条
+# `Status: Remaining` 的活，正文写 `Reward: $0.035` 到 `$0.05` —— 三分半到五分钱。
+# 仓库名本身就是「机器人陷阱基准测试」：它测的就是会不会有 agent 去追这种数字。
+#
+# 旧算法里 `max(amt, 20)` 把它们抬到 $20 的档位，统一拿 8.8 分，
+# 于是这五条排进前六名 —— 而全轮唯一一条真钱（$10）已经交付了。
+# 也就是说：代码「有金额就给分」这个设计，被「金额小到不是钱」绕过去了。
+MIN_BOUNTY_USD = 1.0
+
 
 
 def _amounts(text):
@@ -828,6 +842,43 @@ PAYABLE_HINT = {
 }
 
 
+# ---------------------------------------------------------------- 看板镜像帖
+#
+# 有一类 issue 的「open」是假的：它们是别的平台往 GitHub 镜像的看板帖，
+# 真实状态写在正文里，GitHub 上永远是 open —— 帖子的作用是存档，不是派活。
+#
+# 实测 auscaster/frantic-board#615（$10、1309 星、挂了 2.6 天、只有 1 条评论）：
+# 正文写着 `Slots: 1 (filled)` 和 `Status: delivered`，作者是 github-actions[bot]。
+# 它是我那轮扫描的第 1 名 —— 也是唯一一条「有真钱」的活。
+# 看标签和 open 状态都会判它可接，只有读正文才知道它早就交付了。
+#
+# 这一条比「分数低」严重：不是排后面，是根本没有这条活。
+
+RE_BOARD_SLOTS = re.compile(r"slots?\s*:\s*\d+\s*\(([a-z]+)\)", re.I)
+RE_BOARD_STATUS = re.compile(r"^\s*status\s*:\s*([a-z]+)", re.I | re.M)
+# 先确认这是看板帖，才去信 `Status:` 那一行。
+# 否则普通 issue 正文里一句「Status: closed」会被误读成这条活已关闭。
+RE_BOARD_MARK = re.compile(r"worker price|funding receipt|claim\s*:\s*https?://", re.I)
+BOARD_TAKEN = {"filled", "delivered", "paid", "closed", "cancelled", "canceled"}
+
+
+def board_availability(body):
+    """这条镜像帖的活还在不在。返回 (是否已不可接, 说明)。
+
+    `Status: remaining` / `Slots: 2 (open)` 都算还在 —— 那是陷阱仓库那五条的写法，
+    它们的问题不是「已交付」，是「金额小到不是钱」，由 MIN_BOUNTY_USD 处理。
+    """
+    text = body or ""
+    m = RE_BOARD_SLOTS.search(text)
+    if m and m.group(1).lower() in BOARD_TAKEN:
+        return True, f"名额已满（slots {m.group(1)}）"
+    if RE_BOARD_MARK.search(text):
+        m = RE_BOARD_STATUS.search(text)
+        if m and m.group(1).lower() in BOARD_TAKEN:
+            return True, f"已交付/已关闭（status {m.group(1)}）"
+    return False, None
+
+
 # ---------------------------------------------------------------- 打分
 
 def score_one(issue, repo, siblings, payout=None, merge=None):
@@ -880,10 +931,23 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
             verdict = "SUSPECT"
         hits.append(f"仓库 {int(repo_days)} 天没动")
 
+    # 镜像帖：正文说名额满了或已经交付，那这条活就不存在了。
+    # 它和「仓库凉了」不同 —— 仓库可能非常健康，只是这一条被别人做完了。
+    taken, board_note = board_availability(body)
+    if taken:
+        if verdict == "REAL":
+            verdict = "SUSPECT"
+        hits.append(board_note)
+
     # 1) 赏金 0-25
     amt = extract_amount(title, body)
-    if amt <= 0:
+    if amt < MIN_BOUNTY_USD:
+        # 不只是「没写金额」，还包括「写了但小到不是钱」。
+        # 后者更危险：它带着一个数字，看起来比没写金额更可信，
+        # 却同样一分钱也换不到。
         pay = 0.0
+        if amt > 0:
+            hits.append(f"标价 ${amt:g}，低于 ${MIN_BOUNTY_USD:g} 不算工钱")
     else:
         pay = 25.0 * min(1.0, math.log10(max(amt, 20) / 20.0) / 2.0 + 0.35)
         pay = max(0.0, min(25.0, pay))
@@ -1013,8 +1077,12 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     # 一开始试过直接封顶 45 分，结果前 12 名全并列 45.0 —— 区分度被削平了，
     # 等于用一个更糟的问题换掉原来的问题。它该影响的是「谁先被看到」，
     # 不是「这条本来值多少分」。
-    # tier=0 写了金额，tier=1 没写。排序时 tier 优先，同档内比分数。
-    tier = 0 if amt > 0 else 1
+    # tier=0 写了真钱，tier=1 没写或写了不算钱的。排序时 tier 优先，同档内比分数。
+    #
+    # 这里必须和赏金那一维用同一个门槛：之前是 `amt > 0`，
+    # 于是 $0.035 也算「写了金额」，和 $500 同处第一档 ——
+    # 分数上已经把它打到 0 了，档次上却又把它放回前排。
+    tier = 0 if amt >= MIN_BOUNTY_USD else 1
 
     # 「这个项目到底付过钱没有」也进档次，理由同上：它是前提，不是加分项。
     # 实测 bad-antics/lateralus-lang：283 个开着、15 条关闭全是作者自己关、
@@ -1047,6 +1115,11 @@ def score_one(issue, repo, siblings, payout=None, merge=None):
     # 合并率过低是「这条路不通」，比「优先级低」严重得多，单独落一个更低的档。
     # 实测排序效果：AUREN 从第 1 名掉到筛选线之外。
     if merge_dead:
+        tier += 2
+
+    # 已交付 / 名额已满：不是「排后面」，是「这条已经没了」。
+    # 比合并率更彻底，所以单独再降两档。
+    if taken:
         tier += 2
 
     # 「没查到」不能排在「查过且不错」前面。
@@ -1397,6 +1470,13 @@ def post_process(rows):
                 if tag not in m["hits"]:
                     m["hits"].append(tag)
                 m["amount"] = 0
+                # 金额清零了，档次也得跟着退。
+                # 只清金额不降档，就会留下「金额 0 却还在第一档」的行 ——
+                # 而第一档是「有真钱」的意思，排在它前面的都是要真掏钱看的。
+                # 实测 EquinoxCore-Foundation/equinox-core#3：补查过付款历史，
+                # tier 停在 score_one 算出的 0，amount 却被这里改成 0，
+                # 于是它顶着「金额 0、第一档」混在一堆有报价的条目里。
+                m["tier"] = max(int(m.get("tier") or 0), 1)
                 _downgrade(m, cap=20.0, payable="代币/需核实")
     return rows
 
